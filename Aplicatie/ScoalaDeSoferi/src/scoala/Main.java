@@ -8,7 +8,7 @@ import javax.swing.*;
 
 /**
  * Punctul de intrare al aplicatiei.
- * Pasi: (1) verifica ca fisierul bazei de date exista, (2) se asigura ca exista
+ * Pasi: (1) verifica conexiunea la baza de date, (2) se asigura ca exista
  * un administrator, (3) afiseaza fereastra de logare.
  */
 public class Main {
@@ -22,7 +22,7 @@ public class Main {
             }
 
             try {
-                Database.verificaFisier();
+                Database.verificaConexiunea();
                 new AuthService().asiguraAdminImplicit();
                 Navigator.afiseazaLogin();
             } catch (Exception e) {

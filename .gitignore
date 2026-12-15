@@ -1,0 +1,7 @@
+# Secrete (nu se predau)
+.env
+
+# Fisiere IntelliJ / build
+.idea/
+out/
+*.iml

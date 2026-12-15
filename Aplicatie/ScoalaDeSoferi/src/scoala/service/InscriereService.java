@@ -67,7 +67,7 @@ public class InscriereService {
                 conn.commit();
             } catch (SQLException e) {
                 conn.rollback();
-                if (e.getMessage() != null && e.getMessage().contains("Cursant.email")) {
+                if (e.getErrorCode() == 1062 && e.getMessage() != null && e.getMessage().contains("'email'")) {
                     throw new ValidareException("Există deja un cursant cu acest email.");
                 }
                 throw e;
