@@ -1,5 +1,6 @@
 package scoala.ui;
 
+import scoala.model.PersoanaOptiune;
 import scoala.service.IndisponibilitateService;
 import scoala.service.ValidareException;
 
@@ -7,8 +8,13 @@ import javax.swing.*;
 import java.awt.*;
 import java.sql.SQLException;
 import java.time.LocalDate;
+import java.util.List;
 
-/** Formularul de adaugare a unui interval de indisponibilitate. */
+/**
+ * Formularul de adaugare a unui interval de indisponibilitate.
+ * Pentru cursant/instructor persoana este fixa (contul logat); pentru administrator
+ * formularul are in plus o lista din care se alege persoana.
+ */
 public class AdaugaIndisponibilitateDialog extends JDialog {
 
     private final JTextField campData = new JTextField(LocalDate.now().plusDays(1).toString(), 20);
@@ -17,15 +23,27 @@ public class AdaugaIndisponibilitateDialog extends JDialog {
     private final JTextField campMotiv = new JTextField(20);
 
     private final IndisponibilitateService service = new IndisponibilitateService();
-    private final boolean pentruInstructor;
-    private final int idProprietar;
+    private final PersoanaOptiune persoanaFixa;               // null daca se alege din lista
+    private final JComboBox<PersoanaOptiune> comboPersoana;   // null daca persoana este fixa
     private final Runnable laSucces;
 
+    /** Varianta pentru cursant/instructor: persoana este cea logata. */
     public AdaugaIndisponibilitateDialog(Window parinte, boolean pentruInstructor, int idProprietar,
                                          Runnable laSucces) {
+        this(parinte, new PersoanaOptiune(pentruInstructor, idProprietar, ""), null, laSucces);
+    }
+
+    /** Varianta pentru administrator: persoana se alege dintr-o lista. */
+    public AdaugaIndisponibilitateDialog(Window parinte, List<PersoanaOptiune> persoane, Runnable laSucces) {
+        this(parinte, null, persoane, laSucces);
+    }
+
+    private AdaugaIndisponibilitateDialog(Window parinte, PersoanaOptiune persoanaFixa,
+                                          List<PersoanaOptiune> persoane, Runnable laSucces) {
         super(parinte, "Adaugă indisponibilitate", ModalityType.APPLICATION_MODAL);
-        this.pentruInstructor = pentruInstructor;
-        this.idProprietar = idProprietar;
+        this.persoanaFixa = persoanaFixa;
+        this.comboPersoana = persoane == null ? null
+                : new JComboBox<>(persoane.toArray(new PersoanaOptiune[0]));
         this.laSucces = laSucces;
 
         JPanel panou = new JPanel(new GridBagLayout());
@@ -35,6 +53,9 @@ public class AdaugaIndisponibilitateDialog extends JDialog {
         g.fill = GridBagConstraints.HORIZONTAL;
 
         int rand = 0;
+        if (comboPersoana != null) {
+            rand = adaugaRand(panou, g, rand, "Persoană *", comboPersoana);
+        }
         rand = adaugaRand(panou, g, rand, "Data * (AAAA-LL-ZZ)", campData);
         rand = adaugaRand(panou, g, rand, "De la ora * (HH:MM)", campDeLa);
         rand = adaugaRand(panou, g, rand, "Până la ora * (HH:MM)", campPanaLa);
@@ -65,8 +86,14 @@ public class AdaugaIndisponibilitateDialog extends JDialog {
     }
 
     private void salveaza() {
+        PersoanaOptiune persoana = comboPersoana != null
+                ? (PersoanaOptiune) comboPersoana.getSelectedItem() : persoanaFixa;
+        if (persoana == null) {
+            JOptionPane.showMessageDialog(this, "Alege o persoană.", "Date invalide", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
         try {
-            service.adauga(pentruInstructor, idProprietar, campData.getText(), campDeLa.getText(),
+            service.adauga(persoana.instructor(), persoana.id(), campData.getText(), campDeLa.getText(),
                     campPanaLa.getText(), campMotiv.getText());
             laSucces.run();
             dispose();

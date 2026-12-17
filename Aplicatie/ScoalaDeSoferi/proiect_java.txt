@@ -1,0 +1,4032 @@
+﻿===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\Main.java =====
+package scoala;
+
+import scoala.db.Database;
+import scoala.service.AuthService;
+import scoala.ui.Navigator;
+
+import javax.swing.*;
+
+/**
+ * Punctul de intrare al aplicatiei.
+ * Pasi: (1) verifica conexiunea la baza de date, (2) se asigura ca exista
+ * un administrator, (3) afiseaza fereastra de logare.
+ */
+public class Main {
+
+    public static void main(String[] args) {
+        SwingUtilities.invokeLater(() -> {
+            try {
+                UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
+            } catch (Exception ignorata) {
+                // daca nu merge, ramane aspectul implicit Swing
+            }
+
+            try {
+                Database.verificaConexiunea();
+                new AuthService().asiguraAdminImplicit();
+                Navigator.afiseazaLogin();
+            } catch (Exception e) {
+                JOptionPane.showMessageDialog(null,
+                        "Aplicatia nu a putut porni:\n" + e.getMessage(),
+                        "Eroare", JOptionPane.ERROR_MESSAGE);
+                System.exit(1);
+            }
+        });
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\dao\CategorieDao.java =====
+package scoala.dao;
+
+import scoala.db.Database;
+import scoala.model.Categorie;
+
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+
+/** SQL pentru tabelul Categorie. */
+public class CategorieDao {
+
+    public List<Categorie> listeaza() throws SQLException {
+        String sql = "SELECT cod, descriere, varsta_minima, pret FROM Categorie ORDER BY cod";
+        List<Categorie> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) {
+                rezultat.add(new Categorie(rs.getString("cod"), rs.getString("descriere"),
+                        rs.getInt("varsta_minima"), rs.getDouble("pret")));
+            }
+        }
+        return rezultat;
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\dao\ContDao.java =====
+package scoala.dao;
+
+import scoala.db.Database;
+import scoala.model.Cont;
+import scoala.model.Rol;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.Optional;
+
+/**
+ * DAO (Data Access Object) pentru tabelul Cont: aici se afla tot SQL-ul
+ * legat de conturi. Restul aplicatiei nu scrie SQL direct.
+ */
+public class ContDao {
+
+    /** Cauta un cont dupa numele de utilizator (gol daca nu exista). */
+    public Optional<Cont> gasesteDupaNumeUtilizator(String numeUtilizator) throws SQLException {
+        String sql = "SELECT id_cont, nume_utilizator, parola, rol FROM Cont WHERE nume_utilizator = ?";
+        try (Connection conn = Database.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, numeUtilizator);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return Optional.of(new Cont(
+                            rs.getInt("id_cont"),
+                            rs.getString("nume_utilizator"),
+                            rs.getString("parola"),
+                            Rol.dinDb(rs.getString("rol"))));
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** Verifica daca exista cel putin un cont cu rolul dat. */
+    public boolean existaCuRol(Rol rol) throws SQLException {
+        String sql = "SELECT 1 FROM Cont WHERE rol = ? LIMIT 1";
+        try (Connection conn = Database.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, rol.valoareDb());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    /** Insereaza un cont nou (conexiune proprie). Parola trebuie sa fie deja hash-uita. */
+    public void insereaza(String numeUtilizator, String parolaHash, Rol rol) throws SQLException {
+        try (Connection conn = Database.getConnection()) {
+            insereaza(conn, numeUtilizator, parolaHash, rol);
+        }
+    }
+
+    /**
+     * Insereaza un cont folosind o conexiune data (pentru tranzactii: cont + cursant + dosar
+     * se salveaza impreuna). Intoarce id-ul generat.
+     */
+    public int insereaza(Connection conn, String numeUtilizator, String parolaHash, Rol rol)
+            throws SQLException {
+        String sql = "INSERT INTO Cont (nume_utilizator, parola, rol) VALUES (?, ?, ?)";
+        try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setString(1, numeUtilizator);
+            ps.setString(2, parolaHash);
+            ps.setString(3, rol.valoareDb());
+            ps.executeUpdate();
+            try (ResultSet rs = ps.getGeneratedKeys()) {
+                rs.next();
+                return rs.getInt(1);
+            }
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\dao\CursantDao.java =====
+package scoala.dao;
+
+import scoala.db.Database;
+import scoala.model.CursantProfil;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+/** SQL pentru tabelul Cursant. Primeste conexiunea din exterior (face parte dintr-o tranzactie). */
+public class CursantDao {
+
+    /** Insereaza un cursant legat de un cont. Email/telefon pot fi null. Intoarce id-ul generat. */
+    public int insereaza(Connection conn, String nume, String prenume, String email,
+                         LocalDate dataNastere, String telefon, int idCont) throws SQLException {
+        String sql = "INSERT INTO Cursant (nume, prenume, email, data_nastere, telefon, id_cont) "
+                + "VALUES (?, ?, ?, ?, ?, ?)";
+        try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setString(1, nume);
+            ps.setString(2, prenume);
+            ps.setString(3, email);                       // null => NULL in baza
+            ps.setString(4, dataNastere.toString());      // format ISO: YYYY-MM-DD
+            ps.setString(5, telefon);
+            ps.setInt(6, idCont);
+            ps.executeUpdate();
+            try (ResultSet rs = ps.getGeneratedKeys()) {
+                rs.next();
+                return rs.getInt(1);
+            }
+        }
+    }
+
+    /** Cursantul asociat unui cont (gol daca contul nu are profil de cursant). */
+    public Optional<CursantProfil> gasesteDupaCont(int idCont) throws SQLException {
+        String sql = "SELECT id_cursant, nume, prenume FROM Cursant WHERE id_cont = ?";
+        try (Connection conn = Database.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, idCont);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return Optional.of(new CursantProfil(rs.getInt("id_cursant"),
+                            rs.getString("nume"), rs.getString("prenume")));
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** Toti cursantii, alfabetic (pentru liste derulante). */
+    public List<CursantProfil> listeaza() throws SQLException {
+        String sql = "SELECT id_cursant, nume, prenume FROM Cursant ORDER BY nume, prenume";
+        List<CursantProfil> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) {
+                rezultat.add(new CursantProfil(rs.getInt("id_cursant"),
+                        rs.getString("nume"), rs.getString("prenume")));
+            }
+        }
+        return rezultat;
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\dao\DosarDao.java =====
+package scoala.dao;
+
+import scoala.db.Database;
+import scoala.model.DosarInfo;
+import scoala.model.DosarOptiune;
+import scoala.model.DosarRand;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+/** SQL pentru tabelul Dosar_Inscriere. */
+public class DosarDao {
+
+    /** Insereaza un dosar nou (status 'activ'), in cadrul unei tranzactii. */
+    public void insereaza(Connection conn, int idCursant, int idSerie, String codCategorie,
+                          boolean fisaMedicala) throws SQLException {
+        String sql = "INSERT INTO Dosar_Inscriere "
+                + "(data_inscriere, status, fisa_medicala, id_cursant, id_serie, cod_categorie) "
+                + "VALUES (?, 'activ', ?, ?, ?, ?)";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, LocalDate.now().toString());
+            ps.setInt(2, fisaMedicala ? 1 : 0);
+            ps.setInt(3, idCursant);
+            ps.setInt(4, idSerie);
+            ps.setString(5, codCategorie);
+            ps.executeUpdate();
+        }
+    }
+
+    /** Toate dosarele, cu datele cursantului (JOIN pe 4 tabele), cele mai noi primele. */
+    public List<DosarRand> listeaza() throws SQLException {
+        String sql = """
+                SELECT d.id_dosar, c.nume, c.prenume, ct.nume_utilizator, s.cod_serie,
+                       d.cod_categorie, d.status, d.fisa_medicala, d.data_inscriere
+                FROM Dosar_Inscriere d
+                JOIN Cursant c ON c.id_cursant = d.id_cursant
+                JOIN Cont ct   ON ct.id_cont = c.id_cont
+                JOIN Serie s   ON s.id_serie = d.id_serie
+                ORDER BY d.id_dosar DESC
+                """;
+        List<DosarRand> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) {
+                rezultat.add(new DosarRand(
+                        rs.getInt("id_dosar"),
+                        rs.getString("nume") + " " + rs.getString("prenume"),
+                        rs.getString("nume_utilizator"),
+                        rs.getString("cod_serie"),
+                        rs.getString("cod_categorie"),
+                        rs.getString("status"),
+                        rs.getInt("fisa_medicala") == 1,
+                        rs.getString("data_inscriere")));
+            }
+        }
+        return rezultat;
+    }
+
+    /** Dosarele active, pentru listele derulante (ex: programarea unei sedinte). */
+    public List<DosarOptiune> listeazaActive() throws SQLException {
+        String sql = """
+                SELECT d.id_dosar, c.nume, c.prenume, d.cod_categorie, s.cod_serie
+                FROM Dosar_Inscriere d
+                JOIN Cursant c ON c.id_cursant = d.id_cursant
+                JOIN Serie s   ON s.id_serie = d.id_serie
+                WHERE d.status = 'activ'
+                ORDER BY c.nume, c.prenume
+                """;
+        List<DosarOptiune> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) {
+                rezultat.add(new DosarOptiune(
+                        rs.getInt("id_dosar"),
+                        rs.getString("nume") + " " + rs.getString("prenume"),
+                        rs.getString("cod_categorie"),
+                        rs.getString("cod_serie")));
+            }
+        }
+        return rezultat;
+    }
+
+    /** Cursantul si statusul unui dosar (gol daca dosarul nu exista). Foloseste conexiunea data. */
+    public Optional<DosarInfo> gaseste(Connection conn, int idDosar) throws SQLException {
+        String sql = "SELECT id_cursant, status FROM Dosar_Inscriere WHERE id_dosar = ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, idDosar);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return Optional.of(new DosarInfo(rs.getInt("id_cursant"), rs.getString("status")));
+                }
+            }
+        }
+        return Optional.empty();
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\dao\IndisponibilitateDao.java =====
+package scoala.dao;
+
+import scoala.db.Database;
+import scoala.model.IndisponibilitateAdminRand;
+import scoala.model.IndisponibilitateRand;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * SQL pentru tabelul Indisponibilitate (intervale in care cursantul/instructorul nu poate veni).
+ * O indisponibilitate apartine fie unui cursant (id_cursant), fie unui instructor (id_instructor).
+ * Numele coloanei vine din cod (nu de la utilizator), deci nu exista risc de SQL injection.
+ */
+public class IndisponibilitateDao {
+
+    private static final DateTimeFormatter ORA = DateTimeFormatter.ofPattern("HH:mm:ss");
+    private static final String COL_CURSANT = "id_cursant";
+    private static final String COL_INSTRUCTOR = "id_instructor";
+
+    // ------------------------------------------------------------------
+    // Verificare de suprapunere
+    // ------------------------------------------------------------------
+
+    public boolean existaPentruCursant(Connection conn, int idCursant, LocalDate data,
+                                       LocalTime inceput, LocalTime sfarsit) throws SQLException {
+        return exista(conn, COL_CURSANT, idCursant, data, inceput, sfarsit);
+    }
+
+    public boolean existaPentruInstructor(Connection conn, int idInstructor, LocalDate data,
+                                          LocalTime inceput, LocalTime sfarsit) throws SQLException {
+        return exista(conn, COL_INSTRUCTOR, idInstructor, data, inceput, sfarsit);
+    }
+
+    /**
+     * Doua intervale se suprapun daca fiecare incepe INAINTE ca celalalt sa se termine.
+     * Nu sunt suprapuse daca doar se ating (ex: 14:00-16:00 si 16:00-17:00).
+     */
+    private boolean exista(Connection conn, String coloana, int id, LocalDate data,
+                           LocalTime inceput, LocalTime sfarsit) throws SQLException {
+        String sql = "SELECT 1 FROM Indisponibilitate WHERE " + coloana + " = ? AND `data` = ? "
+                + "AND ora_inceput < ? AND ora_sfarsit > ? LIMIT 1";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, id);
+            ps.setString(2, data.toString());
+            ps.setString(3, sfarsit.format(ORA));
+            ps.setString(4, inceput.format(ORA));
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Inserare
+    // ------------------------------------------------------------------
+
+    public void insereazaPentruCursant(Connection conn, int idCursant, LocalDate data, LocalTime inceput,
+                                       LocalTime sfarsit, String motiv) throws SQLException {
+        insereaza(conn, COL_CURSANT, idCursant, data, inceput, sfarsit, motiv);
+    }
+
+    public void insereazaPentruInstructor(Connection conn, int idInstructor, LocalDate data, LocalTime inceput,
+                                          LocalTime sfarsit, String motiv) throws SQLException {
+        insereaza(conn, COL_INSTRUCTOR, idInstructor, data, inceput, sfarsit, motiv);
+    }
+
+    private void insereaza(Connection conn, String coloana, int id, LocalDate data, LocalTime inceput,
+                           LocalTime sfarsit, String motiv) throws SQLException {
+        String sql = "INSERT INTO Indisponibilitate (`data`, ora_inceput, ora_sfarsit, motiv, " + coloana + ") "
+                + "VALUES (?, ?, ?, ?, ?)";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, data.toString());
+            ps.setString(2, inceput.format(ORA));
+            ps.setString(3, sfarsit.format(ORA));
+            ps.setString(4, motiv);   // null => NULL in baza
+            ps.setInt(5, id);
+            ps.executeUpdate();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Citire (doar de azi incolo)
+    // ------------------------------------------------------------------
+
+    public List<IndisponibilitateRand> listeazaPentruCursant(int idCursant) throws SQLException {
+        return listeaza(COL_CURSANT, idCursant);
+    }
+
+    public List<IndisponibilitateRand> listeazaPentruInstructor(int idInstructor) throws SQLException {
+        return listeaza(COL_INSTRUCTOR, idInstructor);
+    }
+
+    private List<IndisponibilitateRand> listeaza(String coloana, int id) throws SQLException {
+        String sql = "SELECT id_indisponibilitate, `data`, TIME_FORMAT(ora_inceput, '%H:%i') AS de_la, "
+                + "TIME_FORMAT(ora_sfarsit, '%H:%i') AS pana_la, motiv "
+                + "FROM Indisponibilitate WHERE " + coloana + " = ? AND `data` >= CURDATE() "
+                + "ORDER BY `data`, ora_inceput";
+        List<IndisponibilitateRand> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    rezultat.add(new IndisponibilitateRand(rs.getInt("id_indisponibilitate"),
+                            rs.getString("data"), rs.getString("de_la"),
+                            rs.getString("pana_la"), rs.getString("motiv")));
+                }
+            }
+        }
+        return rezultat;
+    }
+
+    // ------------------------------------------------------------------
+    // Stergere (doar daca apartine proprietarului)
+    // ------------------------------------------------------------------
+
+    public boolean stergePentruCursant(int idIndisponibilitate, int idCursant) throws SQLException {
+        return sterge(COL_CURSANT, idIndisponibilitate, idCursant);
+    }
+
+    public boolean stergePentruInstructor(int idIndisponibilitate, int idInstructor) throws SQLException {
+        return sterge(COL_INSTRUCTOR, idIndisponibilitate, idInstructor);
+    }
+
+    private boolean sterge(String coloana, int idIndisponibilitate, int idProprietar) throws SQLException {
+        String sql = "DELETE FROM Indisponibilitate WHERE id_indisponibilitate = ? AND " + coloana + " = ?";
+        try (Connection conn = Database.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, idIndisponibilitate);
+            ps.setInt(2, idProprietar);
+            return ps.executeUpdate() == 1;
+        }
+    }
+
+    /**
+     * Indisponibilitatile tuturor (de azi incolo), cu numele persoanei. Un rand apartine fie unui
+     * cursant, fie unui instructor, de aceea ambele tabele se leaga cu LEFT JOIN
+     * si numele se alege cu COALESCE (primul care nu este NULL).
+     */
+    public List<IndisponibilitateAdminRand> listeazaToate() throws SQLException {
+        String sql = """
+                SELECT i.id_indisponibilitate, i.`data`,
+                       TIME_FORMAT(i.ora_inceput, '%H:%i') AS de_la,
+                       TIME_FORMAT(i.ora_sfarsit, '%H:%i') AS pana_la, i.motiv,
+                       i.id_cursant, i.id_instructor,
+                       COALESCE(CONCAT(c.nume, ' ', c.prenume), CONCAT(ins.nume, ' ', ins.prenume)) AS persoana
+                FROM Indisponibilitate i
+                LEFT JOIN Cursant c      ON c.id_cursant = i.id_cursant
+                LEFT JOIN Instructor ins ON ins.id_instructor = i.id_instructor
+                WHERE i.`data` >= CURDATE()
+                ORDER BY i.`data`, i.ora_inceput
+                """;
+        List<IndisponibilitateAdminRand> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                int idCursant = rs.getInt("id_cursant");
+                boolean esteCursant = !rs.wasNull();
+                rezultat.add(new IndisponibilitateAdminRand(
+                        rs.getInt("id_indisponibilitate"), rs.getString("data"),
+                        rs.getString("de_la"), rs.getString("pana_la"), rs.getString("motiv"),
+                        !esteCursant,
+                        esteCursant ? idCursant : rs.getInt("id_instructor"),
+                        rs.getString("persoana")));
+            }
+        }
+        return rezultat;
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\dao\InstructorDao.java =====
+package scoala.dao;
+
+import scoala.db.Database;
+import scoala.model.InstructorRand;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+/** SQL pentru tabelul Instructor. */
+public class InstructorDao {
+
+    /** Insereaza un instructor legat de un cont (in cadrul unei tranzactii). Atestatul poate fi null. */
+    public int insereaza(Connection conn, String nume, String prenume, String atestat, int idCont)
+            throws SQLException {
+        String sql = "INSERT INTO Instructor (nume, prenume, atestat, id_cont) VALUES (?, ?, ?, ?)";
+        try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+            ps.setString(1, nume);
+            ps.setString(2, prenume);
+            ps.setString(3, atestat);
+            ps.setInt(4, idCont);
+            ps.executeUpdate();
+            try (ResultSet rs = ps.getGeneratedKeys()) {
+                rs.next();
+                return rs.getInt(1);
+            }
+        }
+    }
+
+    /** Toti instructorii, cu numele contului, ordonati alfabetic. */
+    public List<InstructorRand> listeaza() throws SQLException {
+        String sql = """
+                SELECT i.id_instructor, i.nume, i.prenume, c.nume_utilizator, i.atestat
+                FROM Instructor i
+                JOIN Cont c ON c.id_cont = i.id_cont
+                ORDER BY i.nume, i.prenume
+                """;
+        List<InstructorRand> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) {
+                rezultat.add(new InstructorRand(
+                        rs.getInt("id_instructor"),
+                        rs.getString("nume"),
+                        rs.getString("prenume"),
+                        rs.getString("nume_utilizator"),
+                        rs.getString("atestat")));
+            }
+        }
+        return rezultat;
+    }
+
+    /** Instructorul asociat unui cont (gol daca contul nu are profil de instructor). */
+    public Optional<InstructorRand> gasesteDupaCont(int idCont) throws SQLException {
+        String sql = """
+                SELECT i.id_instructor, i.nume, i.prenume, c.nume_utilizator, i.atestat
+                FROM Instructor i
+                JOIN Cont c ON c.id_cont = i.id_cont
+                WHERE i.id_cont = ?
+                """;
+        try (Connection conn = Database.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, idCont);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return Optional.of(new InstructorRand(rs.getInt("id_instructor"), rs.getString("nume"),
+                            rs.getString("prenume"), rs.getString("nume_utilizator"), rs.getString("atestat")));
+                }
+            }
+        }
+        return Optional.empty();
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\dao\PlataDao.java =====
+package scoala.dao;
+
+import scoala.db.Database;
+import scoala.model.DosarPlataRand;
+import scoala.model.PlataRand;
+
+import java.math.BigDecimal;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+
+/** SQL pentru tabelul Plata (si calculul restului de plata pe dosar). */
+public class PlataDao {
+
+    /**
+     * Toate dosarele, cu pretul categoriei, suma platita (SUM) si restul de plata.
+     * LEFT JOIN: dosarele fara nicio plata apar cu suma platita 0.
+     */
+    public List<DosarPlataRand> listeazaDosareCuRest() throws SQLException {
+        String sql = """
+                SELECT d.id_dosar, c.nume, c.prenume, d.cod_categorie, d.status, ct.pret,
+                       COALESCE(SUM(p.suma), 0) AS platit,
+                       ct.pret - COALESCE(SUM(p.suma), 0) AS rest
+                FROM Dosar_Inscriere d
+                JOIN Cursant c    ON c.id_cursant = d.id_cursant
+                JOIN Categorie ct ON ct.cod = d.cod_categorie
+                LEFT JOIN Plata p ON p.id_dosar = d.id_dosar
+                GROUP BY d.id_dosar, c.nume, c.prenume, d.cod_categorie, d.status, ct.pret
+                ORDER BY d.id_dosar DESC
+                """;
+        List<DosarPlataRand> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) {
+                rezultat.add(new DosarPlataRand(
+                        rs.getInt("id_dosar"),
+                        rs.getString("nume") + " " + rs.getString("prenume"),
+                        rs.getString("cod_categorie"),
+                        rs.getString("status"),
+                        rs.getBigDecimal("pret"),
+                        rs.getBigDecimal("platit"),
+                        rs.getBigDecimal("rest")));
+            }
+        }
+        return rezultat;
+    }
+
+    /** Platile unui dosar, cele mai noi primele. */
+    public List<PlataRand> listeazaPentruDosar(int idDosar) throws SQLException {
+        String sql = """
+                SELECT id_plata, DATE_FORMAT(data_plata, '%Y-%m-%d') AS data_plata, metoda_plata, suma
+                FROM Plata
+                WHERE id_dosar = ?
+                ORDER BY data_plata DESC, id_plata DESC
+                """;
+        List<PlataRand> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, idDosar);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    rezultat.add(new PlataRand(
+                            rs.getInt("id_plata"),
+                            rs.getString("data_plata"),
+                            rs.getString("metoda_plata"),
+                            rs.getBigDecimal("suma")));
+                }
+            }
+        }
+        return rezultat;
+    }
+
+    /**
+     * Blocheaza randul dosarului (SELECT ... FOR UPDATE) pana la sfarsitul tranzactiei si intoarce
+     * statusul lui (gol daca dosarul nu exista). Doi administratori care platesc pe acelasi dosar
+     * se asteapta unul pe altul, deci restul de plata nu poate fi depasit prin doua plati simultane.
+     */
+    public Optional<String> blocheazaDosar(Connection conn, int idDosar) throws SQLException {
+        String sql = "SELECT status FROM Dosar_Inscriere WHERE id_dosar = ? FOR UPDATE";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, idDosar);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return Optional.of(rs.getString("status"));
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** Restul de plata al dosarului = pretul categoriei - suma platilor (subinterogare cu SUM). */
+    public BigDecimal restDePlata(Connection conn, int idDosar) throws SQLException {
+        String sql = """
+                SELECT ct.pret - COALESCE((SELECT SUM(p.suma) FROM Plata p WHERE p.id_dosar = d.id_dosar), 0) AS rest
+                FROM Dosar_Inscriere d
+                JOIN Categorie ct ON ct.cod = d.cod_categorie
+                WHERE d.id_dosar = ?
+                """;
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, idDosar);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return rs.getBigDecimal("rest");
+                }
+            }
+        }
+        return BigDecimal.ZERO;
+    }
+
+    /** Insereaza o plata (data_plata ia valoarea implicita din baza: ziua curenta). */
+    public void insereaza(Connection conn, int idDosar, String metoda, BigDecimal suma) throws SQLException {
+        String sql = "INSERT INTO Plata (metoda_plata, suma, id_dosar) VALUES (?, ?, ?)";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, metoda);
+            ps.setBigDecimal(2, suma);
+            ps.setInt(3, idDosar);
+            ps.executeUpdate();
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\dao\SedintaPracticaDao.java =====
+package scoala.dao;
+
+import scoala.db.Database;
+import scoala.model.SedintaCursantRand;
+import scoala.model.SedintaInstructorRand;
+import scoala.model.SedintaPracticaRand;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
+
+/** SQL pentru tabelul Sedinta_Practica. */
+public class SedintaPracticaDao {
+
+    private static final DateTimeFormatter DATA_ORA = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+    // ------------------------------------------------------------------
+    // Verificari de suprapunere (sedintele anulate nu blocheaza nimic)
+    // ------------------------------------------------------------------
+
+    public boolean existaSuprapunereInstructor(Connection conn, int idInstructor,
+                                               LocalDateTime start, LocalDateTime sfarsit) throws SQLException {
+        return existaSuprapunere(conn, "sp.id_instructor = ?", idInstructor, start, sfarsit);
+    }
+
+    public boolean existaSuprapunereVehicul(Connection conn, int idVehicul,
+                                            LocalDateTime start, LocalDateTime sfarsit) throws SQLException {
+        return existaSuprapunere(conn, "sp.id_vehicul = ?", idVehicul, start, sfarsit);
+    }
+
+    /** Se verifica pe CURSANT (nu pe dosar): are ore pe oricare dintre dosarele lui. */
+    public boolean existaSuprapunereCursant(Connection conn, int idCursant,
+                                            LocalDateTime start, LocalDateTime sfarsit) throws SQLException {
+        return existaSuprapunere(conn, "d.id_cursant = ?", idCursant, start, sfarsit);
+    }
+
+    /**
+     * O sedinta existenta se suprapune cu cea noua daca incepe INAINTE ca cea noua sa se termine
+     * si se termina DUPA ce cea noua incepe. Sfarsitul unei sedinte = data_ora + durata_minute.
+     */
+    private boolean existaSuprapunere(Connection conn, String conditie, int id,
+                                      LocalDateTime start, LocalDateTime sfarsit) throws SQLException {
+        String sql = "SELECT 1 FROM Sedinta_Practica sp "
+                + "JOIN Dosar_Inscriere d ON d.id_dosar = sp.id_dosar "
+                + "WHERE " + conditie + " AND sp.status <> 'anulata' "
+                + "AND sp.data_ora < ? "
+                + "AND DATE_ADD(sp.data_ora, INTERVAL sp.durata_minute MINUTE) > ? LIMIT 1";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, id);
+            ps.setString(2, sfarsit.format(DATA_ORA));
+            ps.setString(3, start.format(DATA_ORA));
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Scriere
+    // ------------------------------------------------------------------
+
+    /** Insereaza o sedinta noua, cu statusul 'programata'. */
+    public void insereaza(Connection conn, int idDosar, int idInstructor, int idVehicul,
+                          LocalDateTime start, int durataMinute) throws SQLException {
+        String sql = "INSERT INTO Sedinta_Practica "
+                + "(data_ora, durata_minute, status, id_dosar, id_instructor, id_vehicul) "
+                + "VALUES (?, ?, 'programata', ?, ?, ?)";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, start.format(DATA_ORA));
+            ps.setInt(2, durataMinute);
+            ps.setInt(3, idDosar);
+            ps.setInt(4, idInstructor);
+            ps.setInt(5, idVehicul);
+            ps.executeUpdate();
+        }
+    }
+
+    /** Schimba statusul doar daca sedinta este inca 'programata'. Intoarce true daca s-a schimbat. */
+    public boolean schimbaStatusDinProgramata(int idSedinta, String statusNou) throws SQLException {
+        String sql = "UPDATE Sedinta_Practica SET status = ? WHERE id_sedinta = ? AND status = 'programata'";
+        try (Connection conn = Database.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, statusNou);
+            ps.setInt(2, idSedinta);
+            return ps.executeUpdate() == 1;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Citire
+    // ------------------------------------------------------------------
+
+    /** Toate sedintele practice, in ordine cronologica. */
+    public List<SedintaPracticaRand> listeaza() throws SQLException {
+        String sql = """
+                SELECT sp.id_sedinta,
+                       DATE_FORMAT(sp.data_ora, '%Y-%m-%d %H:%i') AS data_ora_txt,
+                       sp.durata_minute, c.nume, c.prenume, d.cod_categorie,
+                       i.nume AS i_nume, i.prenume AS i_prenume,
+                       v.marca, v.model, v.nr_inmatriculare,
+                       sp.status, sp.calificativ
+                FROM Sedinta_Practica sp
+                JOIN Dosar_Inscriere d ON d.id_dosar = sp.id_dosar
+                JOIN Cursant c         ON c.id_cursant = d.id_cursant
+                JOIN Instructor i      ON i.id_instructor = sp.id_instructor
+                JOIN Vehicul v         ON v.id_vehicul = sp.id_vehicul
+                ORDER BY sp.data_ora
+                """;
+        List<SedintaPracticaRand> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) {
+                rezultat.add(new SedintaPracticaRand(
+                        rs.getInt("id_sedinta"),
+                        rs.getString("data_ora_txt"),
+                        rs.getInt("durata_minute"),
+                        rs.getString("nume") + " " + rs.getString("prenume"),
+                        rs.getString("cod_categorie"),
+                        rs.getString("i_nume") + " " + rs.getString("i_prenume"),
+                        rs.getString("marca") + " " + rs.getString("model")
+                                + " (" + rs.getString("nr_inmatriculare") + ")",
+                        rs.getString("status"),
+                        rs.getString("calificativ")));
+            }
+        }
+        return rezultat;
+    }
+
+    /**
+     * Sedintele unui instructor cu un anumit status (ex: 'programata' sau 'efectuata').
+     * Programul se afiseaza crescator dupa data, istoricul descrescator (cele mai recente primele).
+     */
+    public List<SedintaInstructorRand> listeazaPentruInstructor(int idInstructor, String status,
+                                                                boolean crescator) throws SQLException {
+        String sql = """
+                SELECT sp.id_sedinta,
+                       DATE_FORMAT(sp.data_ora, '%Y-%m-%d %H:%i') AS data_ora_txt,
+                       sp.durata_minute, c.nume, c.prenume, d.cod_categorie,
+                       v.marca, v.model, v.nr_inmatriculare,
+                       sp.status, sp.calificativ, sp.observatii
+                FROM Sedinta_Practica sp
+                JOIN Dosar_Inscriere d ON d.id_dosar = sp.id_dosar
+                JOIN Cursant c         ON c.id_cursant = d.id_cursant
+                JOIN Vehicul v         ON v.id_vehicul = sp.id_vehicul
+                WHERE sp.id_instructor = ? AND sp.status = ?
+                ORDER BY sp.data_ora\s""" + (crescator ? "ASC" : "DESC");
+        List<SedintaInstructorRand> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, idInstructor);
+            ps.setString(2, status);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    rezultat.add(new SedintaInstructorRand(
+                            rs.getInt("id_sedinta"),
+                            rs.getString("data_ora_txt"),
+                            rs.getInt("durata_minute"),
+                            rs.getString("nume") + " " + rs.getString("prenume"),
+                            rs.getString("cod_categorie"),
+                            rs.getString("marca") + " " + rs.getString("model")
+                                    + " (" + rs.getString("nr_inmatriculare") + ")",
+                            rs.getString("status"),
+                            rs.getString("calificativ"),
+                            rs.getString("observatii")));
+                }
+            }
+        }
+        return rezultat;
+    }
+
+    /**
+     * Instructorul incheie lectia: salveaza calificativul si observatiile (manevrele exersate)
+     * si marcheaza sedinta ca efectuata. Functioneaza doar pe sedintele LUI, neanulate.
+     * Intoarce true daca s-a modificat exact un rand.
+     */
+    public boolean finalizeaza(int idSedinta, int idInstructor, String calificativ,
+                               String observatii) throws SQLException {
+        String sql = "UPDATE Sedinta_Practica SET calificativ = ?, observatii = ?, status = 'efectuata' "
+                + "WHERE id_sedinta = ? AND id_instructor = ? AND status IN ('programata', 'efectuata')";
+        try (Connection conn = Database.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, calificativ);
+            ps.setString(2, observatii);
+            ps.setInt(3, idSedinta);
+            ps.setInt(4, idInstructor);
+            return ps.executeUpdate() == 1;
+        }
+    }
+
+    /**
+     * Toate sedintele unui cursant (pe oricare dintre dosarele lui). Cele programate apar primele,
+     * in ordine cronologica, urmate de restul (efectuate, anulate), cele mai recente primele.
+     */
+    public List<SedintaCursantRand> listeazaPentruCursant(int idCursant) throws SQLException {
+        String sql = """
+                SELECT sp.id_sedinta,
+                       DATE_FORMAT(sp.data_ora, '%Y-%m-%d %H:%i') AS data_ora_txt,
+                       sp.durata_minute, i.nume AS i_nume, i.prenume AS i_prenume,
+                       v.marca, v.model, v.nr_inmatriculare,
+                       sp.status, sp.calificativ, sp.observatii
+                FROM Sedinta_Practica sp
+                JOIN Dosar_Inscriere d ON d.id_dosar = sp.id_dosar
+                JOIN Instructor i      ON i.id_instructor = sp.id_instructor
+                JOIN Vehicul v         ON v.id_vehicul = sp.id_vehicul
+                WHERE d.id_cursant = ?
+                ORDER BY CASE WHEN sp.status = 'programata' THEN 0 ELSE 1 END,
+                         CASE WHEN sp.status = 'programata' THEN sp.data_ora END ASC,
+                         sp.data_ora DESC
+                """;
+        List<SedintaCursantRand> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, idCursant);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    rezultat.add(new SedintaCursantRand(
+                            rs.getInt("id_sedinta"),
+                            rs.getString("data_ora_txt"),
+                            rs.getInt("durata_minute"),
+                            rs.getString("i_nume") + " " + rs.getString("i_prenume"),
+                            rs.getString("marca") + " " + rs.getString("model")
+                                    + " (" + rs.getString("nr_inmatriculare") + ")",
+                            rs.getString("status"),
+                            rs.getString("calificativ"),
+                            rs.getString("observatii")));
+                }
+            }
+        }
+        return rezultat;
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\dao\SedintaTeoreticaDao.java =====
+package scoala.dao;
+
+import scoala.db.Database;
+import scoala.model.SedintaTeoreticaRand;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+
+/** SQL pentru tabelul Sedinta_Teoretica. */
+public class SedintaTeoreticaDao {
+
+    /**
+     * Sedintele teoretice ale seriilor in care cursantul are dosare active.
+     * Subinterogarea (IN) afla seriile cursantului, iar interogarea principala le ia sedintele.
+     */
+    public List<SedintaTeoreticaRand> listeazaPentruCursant(int idCursant) throws SQLException {
+        String sql = """
+                SELECT DATE_FORMAT(st.data_ora, '%Y-%m-%d %H:%i') AS data_ora_txt,
+                       st.tema, st.durata_minute, sl.denumire, se.cod_serie
+                FROM Sedinta_Teoretica st
+                JOIN Sala sl   ON sl.id_sala = st.id_sala
+                JOIN Serie se  ON se.id_serie = st.id_serie
+                WHERE st.id_serie IN (SELECT d.id_serie
+                                      FROM Dosar_Inscriere d
+                                      WHERE d.id_cursant = ? AND d.status = 'activ')
+                ORDER BY st.data_ora
+                """;
+        List<SedintaTeoreticaRand> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, idCursant);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    rezultat.add(new SedintaTeoreticaRand(rs.getString("data_ora_txt"),
+                            rs.getString("tema"), rs.getInt("durata_minute"),
+                            rs.getString("denumire"), rs.getString("cod_serie")));
+                }
+            }
+        }
+        return rezultat;
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\dao\SerieDao.java =====
+package scoala.dao;
+
+import scoala.db.Database;
+import scoala.model.Serie;
+
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+
+/** SQL pentru tabelul Serie. */
+public class SerieDao {
+
+    public List<Serie> listeaza() throws SQLException {
+        String sql = "SELECT id_serie, cod_serie, data_start, data_finalizare FROM Serie ORDER BY data_start DESC";
+        List<Serie> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) {
+                rezultat.add(new Serie(rs.getInt("id_serie"), rs.getString("cod_serie"),
+                        rs.getString("data_start"), rs.getString("data_finalizare")));
+            }
+        }
+        return rezultat;
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\dao\VehiculDao.java =====
+package scoala.dao;
+
+import scoala.db.Database;
+import scoala.model.Vehicul;
+
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+
+/** SQL pentru tabelul Vehicul. */
+public class VehiculDao {
+
+    public List<Vehicul> listeaza() throws SQLException {
+        String sql = "SELECT id_vehicul, marca, model, nr_inmatriculare, data_expirare_itp, "
+                + "data_expirare_asigurare FROM Vehicul ORDER BY marca, model";
+        List<Vehicul> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) {
+                rezultat.add(new Vehicul(rs.getInt("id_vehicul"), rs.getString("marca"),
+                        rs.getString("model"), rs.getString("nr_inmatriculare"),
+                        rs.getString("data_expirare_itp"), rs.getString("data_expirare_asigurare")));
+            }
+        }
+        return rezultat;
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\db\Database.java =====
+package scoala.db;
+
+import scoala.util.Config;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+
+/**
+ * Singurul loc din aplicatie unde se creeaza conexiuni la baza de date (MySQL/MariaDB din XAMPP).
+ * Setarile (host, port, nume baza, utilizator, parola) vin din fisierul .env.
+ * Cheile externe sunt aplicate implicit de InnoDB, nu trebuie activate separat.
+ */
+public final class Database {
+
+    private Database() {
+        // clasa utilitara, nu se instantiaza
+    }
+
+    /** Deschide o conexiune noua. Apelantul o inchide (try-with-resources). */
+    public static Connection getConnection() throws SQLException {
+        String host = Config.optional("DB_HOST", "localhost");
+        String port = Config.optional("DB_PORT", "3306");
+        String baza = Config.optional("DB_NAME", "scoala_soferi");
+        String utilizator = Config.optional("DB_USER", "root");
+        String parola = Config.optional("DB_PASSWORD", "");   // XAMPP: root fara parola
+
+        String url = "jdbc:mariadb://" + host + ":" + port + "/" + baza;
+        return DriverManager.getConnection(url, utilizator, parola);
+    }
+
+    /** Verifica la pornire ca serverul MySQL (XAMPP) ruleaza si ca baza de date exista. */
+    public static void verificaConexiunea() throws SQLException {
+        try (Connection conn = getConnection()) {
+            // daca ajungem aici, conexiunea a reusit
+        } catch (SQLException e) {
+            throw new SQLException("Nu ma pot conecta la baza de date.\n"
+                    + "Verifica daca MySQL este pornit in XAMPP si daca setarile din .env sunt corecte.\n"
+                    + "Detalii: " + e.getMessage(), e);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\Categorie.java =====
+package scoala.model;
+
+/** Un rand din tabelul Categorie (A1, B, C...). */
+public record Categorie(String cod, String descriere, int varstaMinima, double pret) {
+
+    /** Textul afisat in liste derulante (JComboBox). */
+    @Override
+    public String toString() {
+        String desc = (descriere == null || descriere.isBlank()) ? "" : " - " + descriere;
+        return cod + desc + " (" + String.format("%.2f", pret) + " RON)";
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\CerereInregistrarePlata.java =====
+package scoala.model;
+
+/** Datele din formularul de inregistrare a unei plati (suma ramane text, se valideaza in service). */
+public record CerereInregistrarePlata(DosarPlataRand dosar, String metoda, String sumaText) {
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\CerereInscriere.java =====
+package scoala.model;
+
+/**
+ * Datele introduse in formularul "Adauga cursant", exact asa cum vin din interfata
+ * (text brut). Validarea si conversia se fac in InscriereService.
+ */
+public record CerereInscriere(String numeUtilizator, String parola, String nume, String prenume,
+                              String email, String telefon, String dataNastereText,
+                              Serie serie, Categorie categorie, boolean fisaMedicala) {
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\CerereInstructor.java =====
+package scoala.model;
+
+/**
+ * Datele introduse in formularul "Adauga instructor", exact asa cum vin din interfata
+ * (text brut). Validarea se face in InstructorService.
+ */
+public record CerereInstructor(String numeUtilizator, String parola, String nume,
+                               String prenume, String atestat) {
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\CerereSedintaPractica.java =====
+package scoala.model;
+
+/**
+ * Datele din formularul "Programeaza sedinta", exact asa cum vin din interfata
+ * (text brut pentru data, ora si durata). Validarea se face in SedintaPracticaService.
+ */
+public record CerereSedintaPractica(DosarOptiune dosar, InstructorRand instructor, Vehicul vehicul,
+                                    String dataText, String oraText, String durataText) {
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\Cont.java =====
+package scoala.model;
+
+/** Un rand din tabelul Cont. Record = clasa imutabila cu getteri generati automat. */
+public record Cont(int id, String numeUtilizator, String parolaHash, Rol rol) {
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\CursantProfil.java =====
+package scoala.model;
+
+/** Datele de baza ale unui cursant (profilul legat de un cont). */
+public record CursantProfil(int idCursant, String nume, String prenume) {
+
+    @Override
+    public String toString() {
+        return nume + " " + prenume;
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\DosarInfo.java =====
+package scoala.model;
+
+/** Datele minime ale unui dosar, folosite la validarea programarii. */
+public record DosarInfo(int idCursant, String status) {
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\DosarOptiune.java =====
+package scoala.model;
+
+/** Un dosar activ, afisat intr-o lista derulanta: cursant + categorie + serie. */
+public record DosarOptiune(int idDosar, String cursant, String codCategorie, String codSerie) {
+
+    @Override
+    public String toString() {
+        return cursant + " - " + codCategorie + " (serie " + codSerie + ")";
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\DosarPlataRand.java =====
+package scoala.model;
+
+import java.math.BigDecimal;
+
+/**
+ * Situatia platilor pentru un dosar: pretul categoriei, cat s-a platit pana acum si restul.
+ * Sumele sunt BigDecimal (bani), nu double, ca sa nu apara erori de rotunjire.
+ */
+public record DosarPlataRand(int idDosar, String cursant, String codCategorie, String status,
+                             BigDecimal pret, BigDecimal platit, BigDecimal rest) {
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\DosarRand.java =====
+package scoala.model;
+
+/** Un dosar impreuna cu datele cursantului, pentru afisare in tabel. */
+public record DosarRand(int idDosar, String cursant, String numeUtilizator, String codSerie,
+                        String codCategorie, String status, boolean fisaMedicala,
+                        String dataInscriere) {
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\IndisponibilitateAdminRand.java =====
+package scoala.model;
+
+/** O indisponibilitate impreuna cu persoana careia ii apartine (vedere pentru administrator). */
+public record IndisponibilitateAdminRand(int id, String data, String deLa, String panaLa, String motiv,
+                                         boolean instructor, int idProprietar, String persoana) {
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\IndisponibilitateRand.java =====
+package scoala.model;
+
+/** Un interval de indisponibilitate (data, de la ora, pana la ora, motiv). */
+public record IndisponibilitateRand(int id, String data, String deLa, String panaLa, String motiv) {
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\InstructorRand.java =====
+package scoala.model;
+
+/** Un instructor impreuna cu numele contului sau, pentru afisare in tabel si in liste derulante. */
+public record InstructorRand(int idInstructor, String nume, String prenume,
+                             String numeUtilizator, String atestat) {
+
+    /** Textul afisat in liste derulante. */
+    @Override
+    public String toString() {
+        return nume + " " + prenume;
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\PersoanaOptiune.java =====
+package scoala.model;
+
+/** Un cursant sau un instructor, afisat intr-o lista derulanta (ex: la adaugarea unei indisponibilitati). */
+public record PersoanaOptiune(boolean instructor, int id, String nume) {
+
+    @Override
+    public String toString() {
+        return nume + (instructor ? " (instructor)" : " (cursant)");
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\PlataRand.java =====
+package scoala.model;
+
+import java.math.BigDecimal;
+
+/** O plata inregistrata pentru un dosar, pentru afisare in tabel. */
+public record PlataRand(int idPlata, String dataPlata, String metoda, BigDecimal suma) {
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\Rol.java =====
+package scoala.model;
+
+/** Rolurile posibile ale unui cont (corespund valorilor din Cont.rol). */
+public enum Rol {
+    CURSANT("cursant"),
+    INSTRUCTOR("instructor"),
+    ADMINISTRATOR("administrator");
+
+    private final String valoareDb;
+
+    Rol(String valoareDb) {
+        this.valoareDb = valoareDb;
+    }
+
+    /** Valoarea exacta salvata in baza de date. */
+    public String valoareDb() {
+        return valoareDb;
+    }
+
+    /** Text pentru afisare in interfata. */
+    public String eticheta() {
+        return Character.toUpperCase(valoareDb.charAt(0)) + valoareDb.substring(1);
+    }
+
+    /** Converteste textul din baza de date in enum. */
+    public static Rol dinDb(String valoare) {
+        for (Rol rol : values()) {
+            if (rol.valoareDb.equals(valoare)) {
+                return rol;
+            }
+        }
+        throw new IllegalArgumentException("Rol necunoscut in baza de date: " + valoare);
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\SedintaCursantRand.java =====
+package scoala.model;
+
+/** O sedinta practica vazuta din perspectiva cursantului. */
+public record SedintaCursantRand(int idSedinta, String dataOra, int durataMinute, String instructor,
+                                 String vehicul, String status, String calificativ, String observatii) {
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\SedintaInstructorRand.java =====
+package scoala.model;
+
+/** O sedinta practica vazuta din perspectiva instructorului (program si istoric). */
+public record SedintaInstructorRand(int idSedinta, String dataOra, int durataMinute, String cursant,
+                                    String codCategorie, String vehicul, String status,
+                                    String calificativ, String observatii) {
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\SedintaPracticaRand.java =====
+package scoala.model;
+
+/** O sedinta practica cu toate datele necesare afisarii in tabel. */
+public record SedintaPracticaRand(int idSedinta, String dataOra, int durataMinute, String cursant,
+                                  String codCategorie, String instructor, String vehicul,
+                                  String status, String calificativ) {
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\SedintaTeoreticaRand.java =====
+package scoala.model;
+
+/** O sedinta teoretica, cu sala si seria. */
+public record SedintaTeoreticaRand(String dataOra, String tema, int durataMinute, String sala, String codSerie) {
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\Serie.java =====
+package scoala.model;
+
+/** Un rand din tabelul Serie. */
+public record Serie(int id, String codSerie, String dataStart, String dataFinalizare) {
+
+    @Override
+    public String toString() {
+        return codSerie + " (start " + dataStart + ")";
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\model\Vehicul.java =====
+package scoala.model;
+
+/** Un rand din tabelul Vehicul (masinile apartin scolii). */
+public record Vehicul(int id, String marca, String model, String nrInmatriculare,
+                      String dataExpirareItp, String dataExpirareAsigurare) {
+
+    /** Textul afisat in liste derulante. */
+    @Override
+    public String toString() {
+        return marca + " " + model + " (" + nrInmatriculare + ")";
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\service\AuthService.java =====
+package scoala.service;
+
+import scoala.dao.ContDao;
+import scoala.model.Cont;
+import scoala.model.Rol;
+import scoala.util.Config;
+import scoala.util.Parole;
+
+import java.sql.SQLException;
+import java.util.Optional;
+
+/** Logica de autentificare. Interfata (ui) vorbeste cu acest serviciu, nu direct cu baza de date. */
+public class AuthService {
+
+    private final ContDao contDao = new ContDao();
+
+    /**
+     * Intoarce contul daca datele sunt corecte, altfel gol.
+     * Nu spunem daca gresita e parola sau utilizatorul (nu dam indicii).
+     */
+    public Optional<Cont> autentifica(String numeUtilizator, String parola) throws SQLException {
+        if (numeUtilizator == null || numeUtilizator.isBlank() || parola == null || parola.isEmpty()) {
+            return Optional.empty();
+        }
+        Optional<Cont> cont = contDao.gasesteDupaNumeUtilizator(numeUtilizator.trim());
+        if (cont.isPresent() && Parole.verifica(parola, cont.get().parolaHash())) {
+            return cont;
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * La prima rulare baza de date nu are niciun cont, deci nimeni nu s-ar putea loga.
+     * Cream administratorul cu datele din .env (ADMIN_USER / ADMIN_PASSWORD).
+     * Dupa ce exista un administrator, aceste setari nu mai sunt necesare.
+     */
+    public void asiguraAdminImplicit() throws SQLException {
+        if (!contDao.existaCuRol(Rol.ADMINISTRATOR)) {
+            String utilizator = Config.obligatoriu("ADMIN_USER");
+            String parola = Config.obligatoriu("ADMIN_PASSWORD");
+            contDao.insereaza(utilizator, Parole.hash(parola), Rol.ADMINISTRATOR);
+            System.out.println("Cont administrator creat: " + utilizator);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\service\IndisponibilitateService.java =====
+package scoala.service;
+
+import scoala.dao.IndisponibilitateDao;
+import scoala.dao.SedintaPracticaDao;
+import scoala.db.Database;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.format.DateTimeParseException;
+
+/**
+ * Marcarea si stergerea intervalelor de indisponibilitate. Aceeasi logica pentru cursant si
+ * pentru instructor (parametrul pentruInstructor alege tipul proprietarului).
+ */
+public class IndisponibilitateService {
+
+    private static final int MOTIV_MAX = 255;
+
+    private final IndisponibilitateDao indisponibilitateDao = new IndisponibilitateDao();
+    private final SedintaPracticaDao sedintaDao = new SedintaPracticaDao();
+
+    public void adauga(boolean pentruInstructor, int idProprietar, String dataText, String deLaText,
+                       String panaLaText, String motiv) throws ValidareException, SQLException {
+        // ---- 1. Validari ----
+        LocalDate data = parseazaData(dataText);
+        if (data.isBefore(LocalDate.now())) {
+            throw new ValidareException("Data nu poate fi Ã®n trecut.");
+        }
+        LocalTime deLa = parseazaOra(deLaText, "Ora de Ã®nceput");
+        LocalTime panaLa = parseazaOra(panaLaText, "Ora de sfÃ¢rÈ™it");
+        if (!panaLa.isAfter(deLa)) {
+            throw new ValidareException("Ora de sfÃ¢rÈ™it trebuie sÄƒ fie dupÄƒ ora de Ã®nceput.");
+        }
+        String motivCurat = (motiv == null || motiv.isBlank()) ? null : motiv.trim();
+        if (motivCurat != null && motivCurat.length() > MOTIV_MAX) {
+            throw new ValidareException("Motivul este prea lung (maxim " + MOTIV_MAX + " de caractere).");
+        }
+
+        // ---- 2. Verificari in baza de date + inserare, intr-o singura tranzactie ----
+        try (Connection conn = Database.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                boolean suprapusa = pentruInstructor
+                        ? indisponibilitateDao.existaPentruInstructor(conn, idProprietar, data, deLa, panaLa)
+                        : indisponibilitateDao.existaPentruCursant(conn, idProprietar, data, deLa, panaLa);
+                if (suprapusa) {
+                    throw new ValidareException("Ai deja o indisponibilitate care se suprapune cu acest interval.");
+                }
+
+                // nu se poate marca indisponibil un interval in care exista deja o sedinta programata
+                LocalDateTime start = LocalDateTime.of(data, deLa);
+                LocalDateTime sfarsit = LocalDateTime.of(data, panaLa);
+                boolean areSedinta = pentruInstructor
+                        ? sedintaDao.existaSuprapunereInstructor(conn, idProprietar, start, sfarsit)
+                        : sedintaDao.existaSuprapunereCursant(conn, idProprietar, start, sfarsit);
+                if (areSedinta) {
+                    throw new ValidareException("Ai deja o È™edinÈ›Äƒ programatÄƒ Ã®n acest interval. Anuleaz-o mai Ã®ntÃ¢i.");
+                }
+
+                if (pentruInstructor) {
+                    indisponibilitateDao.insereazaPentruInstructor(conn, idProprietar, data, deLa, panaLa, motivCurat);
+                } else {
+                    indisponibilitateDao.insereazaPentruCursant(conn, idProprietar, data, deLa, panaLa, motivCurat);
+                }
+                conn.commit();
+            } catch (ValidareException | SQLException e) {
+                conn.rollback();
+                throw e;
+            }
+        }
+    }
+
+    public void sterge(boolean pentruInstructor, int idProprietar, int idIndisponibilitate)
+            throws ValidareException, SQLException {
+        boolean sters = pentruInstructor
+                ? indisponibilitateDao.stergePentruInstructor(idIndisponibilitate, idProprietar)
+                : indisponibilitateDao.stergePentruCursant(idIndisponibilitate, idProprietar);
+        if (!sters) {
+            throw new ValidareException("Indisponibilitatea nu a fost gÄƒsitÄƒ (poate a fost deja È™tearsÄƒ).");
+        }
+    }
+
+    private static LocalDate parseazaData(String text) throws ValidareException {
+        try {
+            return LocalDate.parse(text == null ? "" : text.trim());
+        } catch (DateTimeParseException e) {
+            throw new ValidareException("Data trebuie sÄƒ fie Ã®n formatul AAAA-LL-ZZ (ex: 2026-12-20).");
+        }
+    }
+
+    private static LocalTime parseazaOra(String text, String denumire) throws ValidareException {
+        try {
+            return LocalTime.parse(text == null ? "" : text.trim());
+        } catch (DateTimeParseException e) {
+            throw new ValidareException(denumire + " trebuie sÄƒ fie Ã®n formatul HH:MM (ex: 14:30).");
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\service\InscriereService.java =====
+package scoala.service;
+
+import scoala.dao.ContDao;
+import scoala.dao.CursantDao;
+import scoala.dao.DosarDao;
+import scoala.db.Database;
+import scoala.model.CerereInscriere;
+import scoala.model.Rol;
+import scoala.util.Parole;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.LocalDate;
+import java.time.Period;
+import java.time.format.DateTimeParseException;
+
+/**
+ * Inscrierea unui cursant nou: valideaza datele, apoi salveaza
+ * cont + cursant + dosar intr-o SINGURA TRANZACTIE
+ * (daca un pas esueaza, nu ramane nimic salvat pe jumatate).
+ */
+public class InscriereService {
+
+    private final ContDao contDao = new ContDao();
+    private final CursantDao cursantDao = new CursantDao();
+    private final DosarDao dosarDao = new DosarDao();
+
+    public void inscrieCursantNou(CerereInscriere cerere) throws ValidareException, SQLException {
+        // ---- 1. Validari ----
+        String utilizator = obligatoriu(cerere.numeUtilizator(), "Numele de utilizator");
+        if (cerere.parola() == null || cerere.parola().isEmpty()) {
+            throw new ValidareException("Parola este obligatorie.");
+        }
+        String nume = obligatoriu(cerere.nume(), "Numele");
+        String prenume = obligatoriu(cerere.prenume(), "Prenumele");
+        LocalDate dataNastere = parseazaData(cerere.dataNastereText());
+        if (cerere.serie() == null) {
+            throw new ValidareException("Nu existÄƒ nicio serie Ã®n baza de date.");
+        }
+        if (cerere.categorie() == null) {
+            throw new ValidareException("Nu existÄƒ nicio categorie Ã®n baza de date.");
+        }
+
+        // varsta minima a categoriei (regula este verificata aici, nu in baza de date)
+        int varsta = Period.between(dataNastere, LocalDate.now()).getYears();
+        if (varsta < cerere.categorie().varstaMinima()) {
+            throw new ValidareException("Categoria " + cerere.categorie().cod()
+                    + " cere minim " + cerere.categorie().varstaMinima()
+                    + " ani (cursantul are " + varsta + ").");
+        }
+        if (contDao.gasesteDupaNumeUtilizator(utilizator).isPresent()) {
+            throw new ValidareException("ExistÄƒ deja un cont cu numele de utilizator '" + utilizator + "'.");
+        }
+
+        // email/telefon goale => NULL (un UNIQUE pe email nu accepta doua texte goale)
+        String email = golInNull(cerere.email());
+        String telefon = golInNull(cerere.telefon());
+
+        // ---- 2. Tranzactia ----
+        try (Connection conn = Database.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                int idCont = contDao.insereaza(conn, utilizator, Parole.hash(cerere.parola()), Rol.CURSANT);
+                int idCursant = cursantDao.insereaza(conn, nume, prenume, email, dataNastere, telefon, idCont);
+                dosarDao.insereaza(conn, idCursant, cerere.serie().id(),
+                        cerere.categorie().cod(), cerere.fisaMedicala());
+                conn.commit();
+            } catch (SQLException e) {
+                conn.rollback();
+                if (e.getErrorCode() == 1062 && e.getMessage() != null && e.getMessage().contains("'email'")) {
+                    throw new ValidareException("ExistÄƒ deja un cursant cu acest email.");
+                }
+                throw e;
+            }
+        }
+    }
+
+    private static String obligatoriu(String valoare, String denumire) throws ValidareException {
+        if (valoare == null || valoare.isBlank()) {
+            throw new ValidareException(denumire + " este obligatoriu.");
+        }
+        return valoare.trim();
+    }
+
+    private static String golInNull(String valoare) {
+        return (valoare == null || valoare.isBlank()) ? null : valoare.trim();
+    }
+
+    private static LocalDate parseazaData(String text) throws ValidareException {
+        try {
+            LocalDate data = LocalDate.parse(text == null ? "" : text.trim()); // format ISO
+            if (data.isAfter(LocalDate.now())) {
+                throw new ValidareException("Data naÈ™terii nu poate fi Ã®n viitor.");
+            }
+            return data;
+        } catch (DateTimeParseException e) {
+            throw new ValidareException("Data naÈ™terii trebuie sÄƒ fie Ã®n formatul AAAA-LL-ZZ (ex: 2005-03-21).");
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\service\InstructorService.java =====
+package scoala.service;
+
+import scoala.dao.ContDao;
+import scoala.dao.InstructorDao;
+import scoala.db.Database;
+import scoala.model.CerereInstructor;
+import scoala.model.Rol;
+import scoala.util.Parole;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+
+/**
+ * Adaugarea unui instructor nou: valideaza datele, apoi salveaza
+ * cont + instructor intr-o SINGURA TRANZACTIE.
+ */
+public class InstructorService {
+
+    private final ContDao contDao = new ContDao();
+    private final InstructorDao instructorDao = new InstructorDao();
+
+    public void adaugaInstructor(CerereInstructor cerere) throws ValidareException, SQLException {
+        // ---- 1. Validari ----
+        String utilizator = obligatoriu(cerere.numeUtilizator(), "Numele de utilizator");
+        if (cerere.parola() == null || cerere.parola().isEmpty()) {
+            throw new ValidareException("Parola este obligatorie.");
+        }
+        String nume = obligatoriu(cerere.nume(), "Numele");
+        String prenume = obligatoriu(cerere.prenume(), "Prenumele");
+        String atestat = golInNull(cerere.atestat());
+
+        if (contDao.gasesteDupaNumeUtilizator(utilizator).isPresent()) {
+            throw new ValidareException("ExistÄƒ deja un cont cu numele de utilizator '" + utilizator + "'.");
+        }
+
+        // ---- 2. Tranzactia ----
+        try (Connection conn = Database.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                int idCont = contDao.insereaza(conn, utilizator, Parole.hash(cerere.parola()), Rol.INSTRUCTOR);
+                instructorDao.insereaza(conn, nume, prenume, atestat, idCont);
+                conn.commit();
+            } catch (SQLException e) {
+                conn.rollback();
+                throw e;
+            }
+        }
+    }
+
+    private static String obligatoriu(String valoare, String denumire) throws ValidareException {
+        if (valoare == null || valoare.isBlank()) {
+            throw new ValidareException(denumire + " este obligatoriu.");
+        }
+        return valoare.trim();
+    }
+
+    private static String golInNull(String valoare) {
+        return (valoare == null || valoare.isBlank()) ? null : valoare.trim();
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\service\LectieService.java =====
+package scoala.service;
+
+import scoala.dao.SedintaPracticaDao;
+
+import java.sql.SQLException;
+import java.util.Arrays;
+
+/** Incheierea unei lectii de catre instructor: calificativ + observatii (manevre exersate). */
+public class LectieService {
+
+    /** Calificativele permise (coloana calificativ are maxim 30 de caractere). */
+    public static final String[] CALIFICATIVE = {"Foarte bine", "Bine", "SatisfÄƒcÄƒtor", "NesatisfÄƒcÄƒtor"};
+    private static final int OBSERVATII_MAX = 2000;
+
+    private final SedintaPracticaDao sedintaDao = new SedintaPracticaDao();
+
+    public void finalizeaza(int idSedinta, int idInstructor, String calificativ, String observatii)
+            throws ValidareException, SQLException {
+        if (calificativ == null || !Arrays.asList(CALIFICATIVE).contains(calificativ)) {
+            throw new ValidareException("Alege un calificativ.");
+        }
+        String obs = (observatii == null || observatii.isBlank()) ? null : observatii.trim();
+        if (obs != null && obs.length() > OBSERVATII_MAX) {
+            throw new ValidareException("ObservaÈ›iile sunt prea lungi (maxim " + OBSERVATII_MAX + " de caractere).");
+        }
+        if (!sedintaDao.finalizeaza(idSedinta, idInstructor, calificativ, obs)) {
+            throw new ValidareException("È˜edinÈ›a nu a fost gÄƒsitÄƒ, a fost anulatÄƒ sau nu Ã®È›i aparÈ›ine.");
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\service\PlataService.java =====
+package scoala.service;
+
+import scoala.dao.PlataDao;
+import scoala.db.Database;
+import scoala.model.CerereInregistrarePlata;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.List;
+
+/**
+ * Inregistrarea platilor. Regula principala: suma unei plati nu poate depasi restul de plata
+ * al dosarului (pretul categoriei minus platile anterioare). Verificarea si inserarea se fac
+ * intr-o singura tranzactie, cu randul dosarului blocat.
+ */
+public class PlataService {
+
+    /** Metodele de plata acceptate (se afiseaza in lista derulanta si se salveaza ca text). */
+    public static final List<String> METODE = List.of("numerar", "card", "transfer bancar");
+
+    private final PlataDao plataDao = new PlataDao();
+
+    public void inregistreaza(CerereInregistrarePlata cerere) throws ValidareException, SQLException {
+        // ---- 1. Validarea datelor din formular ----
+        if (cerere.dosar() == null) {
+            throw new ValidareException("Alege un dosar din tabel.");
+        }
+        if (cerere.metoda() == null || !METODE.contains(cerere.metoda())) {
+            throw new ValidareException("Alege metoda de platÄƒ.");
+        }
+        BigDecimal suma = parseazaSuma(cerere.sumaText());
+        int idDosar = cerere.dosar().idDosar();
+
+        // ---- 2. Verificarile din baza de date si inserarea, intr-o singura tranzactie ----
+        try (Connection conn = Database.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                String status = plataDao.blocheazaDosar(conn, idDosar)
+                        .orElseThrow(() -> new ValidareException("Dosarul ales nu mai existÄƒ."));
+                if ("abandonat".equals(status)) {
+                    throw new ValidareException("Dosarul este abandonat, nu se mai pot Ã®nregistra plÄƒÈ›i.");
+                }
+
+                // restul se citeste dupa blocarea dosarului, deci include si platile abia comise de altcineva
+                BigDecimal rest = plataDao.restDePlata(conn, idDosar);
+                if (rest.signum() <= 0) {
+                    throw new ValidareException("Dosarul este deja achitat integral.");
+                }
+                if (suma.compareTo(rest) > 0) {
+                    throw new ValidareException("Suma introdusÄƒ (" + lei(suma) + ") depÄƒÈ™eÈ™te restul de platÄƒ ("
+                            + lei(rest) + ").");
+                }
+
+                plataDao.insereaza(conn, idDosar, cerere.metoda(), suma);
+                conn.commit();
+            } catch (ValidareException | SQLException e) {
+                conn.rollback();
+                throw e;
+            }
+        }
+    }
+
+    /** Formateaza o suma pentru mesaje si tabele: doua zecimale, punct zecimal, fara notatie stiintifica. */
+    public static String lei(BigDecimal valoare) {
+        return valoare.setScale(2, RoundingMode.HALF_UP).toPlainString() + " RON";
+    }
+
+    private static BigDecimal parseazaSuma(String text) throws ValidareException {
+        String curat = text == null ? "" : text.trim().replace(',', '.');
+        BigDecimal suma;
+        try {
+            suma = new BigDecimal(curat);
+        } catch (NumberFormatException e) {
+            throw new ValidareException("Suma trebuie sÄƒ fie un numÄƒr (ex: 500 sau 250.50).");
+        }
+        if (suma.signum() <= 0) {
+            throw new ValidareException("Suma trebuie sÄƒ fie mai mare decÃ¢t 0.");
+        }
+        if (suma.scale() > 2) {
+            throw new ValidareException("Suma poate avea cel mult 2 zecimale.");
+        }
+        return suma;
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\service\SedintaPracticaService.java =====
+package scoala.service;
+
+import scoala.dao.DosarDao;
+import scoala.dao.IndisponibilitateDao;
+import scoala.dao.SedintaPracticaDao;
+import scoala.db.Database;
+import scoala.model.CerereSedintaPractica;
+import scoala.model.DosarInfo;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.format.DateTimeParseException;
+
+/**
+ * Programarea sedintelor practice. Inainte de salvare se verifica, in ordine:
+ * datele introduse, dosarul activ, apoi suprapunerile (instructor, vehicul, cursant)
+ * si indisponibilitatile marcate de cursant si de instructor.
+ */
+public class SedintaPracticaService {
+
+    private static final int DURATA_MIN = 10;
+    private static final int DURATA_MAX = 240;
+
+    private final DosarDao dosarDao = new DosarDao();
+    private final SedintaPracticaDao sedintaDao = new SedintaPracticaDao();
+    private final IndisponibilitateDao indisponibilitateDao = new IndisponibilitateDao();
+
+    public void programeaza(CerereSedintaPractica cerere) throws ValidareException, SQLException {
+        // ---- 1. Validarea datelor din formular ----
+        if (cerere.dosar() == null) {
+            throw new ValidareException("Alege un cursant (dosar activ). DacÄƒ lista e goalÄƒ, nu existÄƒ dosare active.");
+        }
+        if (cerere.instructor() == null) {
+            throw new ValidareException("Alege un instructor.");
+        }
+        if (cerere.vehicul() == null) {
+            throw new ValidareException("Alege un vehicul.");
+        }
+        LocalDate data = parseazaData(cerere.dataText());
+        LocalTime ora = parseazaOra(cerere.oraText());
+        int durata = parseazaDurata(cerere.durataText());
+
+        LocalDateTime start = LocalDateTime.of(data, ora);
+        LocalDateTime sfarsit = start.plusMinutes(durata);
+        if (start.isBefore(LocalDateTime.now())) {
+            throw new ValidareException("È˜edinÈ›a nu poate fi programatÄƒ Ã®n trecut.");
+        }
+        if (!sfarsit.toLocalDate().equals(data)) {
+            throw new ValidareException("È˜edinÈ›a trebuie sÄƒ se Ã®ncheie Ã®n aceeaÈ™i zi (se terminÄƒ la "
+                    + sfarsit.toLocalTime() + " Ã®n ziua urmÄƒtoare).");
+        }
+
+        // ---- 2. Verificarile din baza de date si inserarea, intr-o singura tranzactie ----
+        try (Connection conn = Database.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                DosarInfo dosar = dosarDao.gaseste(conn, cerere.dosar().idDosar())
+                        .orElseThrow(() -> new ValidareException("Dosarul ales nu mai existÄƒ."));
+                if (!"activ".equals(dosar.status())) {
+                    throw new ValidareException("Dosarul nu este activ (status: " + dosar.status() + ").");
+                }
+
+                int idInstructor = cerere.instructor().idInstructor();
+                int idVehicul = cerere.vehicul().id();
+                LocalTime oraStart = start.toLocalTime();
+                LocalTime oraSfarsit = sfarsit.toLocalTime();
+
+                if (sedintaDao.existaSuprapunereInstructor(conn, idInstructor, start, sfarsit)) {
+                    throw new ValidareException("Instructorul " + cerere.instructor()
+                            + " are deja o È™edinÈ›Äƒ Ã®n acest interval.");
+                }
+                if (sedintaDao.existaSuprapunereVehicul(conn, idVehicul, start, sfarsit)) {
+                    throw new ValidareException("Vehiculul " + cerere.vehicul()
+                            + " este deja folosit Ã®n acest interval.");
+                }
+                if (sedintaDao.existaSuprapunereCursant(conn, dosar.idCursant(), start, sfarsit)) {
+                    throw new ValidareException("Cursantul " + cerere.dosar().cursant()
+                            + " are deja o È™edinÈ›Äƒ Ã®n acest interval.");
+                }
+                if (indisponibilitateDao.existaPentruCursant(conn, dosar.idCursant(), data, oraStart, oraSfarsit)) {
+                    throw new ValidareException("Cursantul " + cerere.dosar().cursant()
+                            + " a marcat acest interval ca indisponibil.");
+                }
+                if (indisponibilitateDao.existaPentruInstructor(conn, idInstructor, data, oraStart, oraSfarsit)) {
+                    throw new ValidareException("Instructorul " + cerere.instructor()
+                            + " a marcat acest interval ca indisponibil.");
+                }
+
+                sedintaDao.insereaza(conn, cerere.dosar().idDosar(), idInstructor, idVehicul, start, durata);
+                conn.commit();
+            } catch (ValidareException | SQLException e) {
+                conn.rollback();
+                throw e;
+            }
+        }
+    }
+
+    /** Anuleaza o sedinta programata (sedintele efectuate sau deja anulate nu se mai pot anula). */
+    public void anuleaza(int idSedinta) throws ValidareException, SQLException {
+        if (!sedintaDao.schimbaStatusDinProgramata(idSedinta, "anulata")) {
+            throw new ValidareException("Doar È™edinÈ›ele cu statusul 'programata' pot fi anulate.");
+        }
+    }
+
+    /** Marcheaza o sedinta programata ca efectuata. */
+    public void marcheazaEfectuata(int idSedinta) throws ValidareException, SQLException {
+        if (!sedintaDao.schimbaStatusDinProgramata(idSedinta, "efectuata")) {
+            throw new ValidareException("Doar È™edinÈ›ele cu statusul 'programata' pot fi marcate ca efectuate.");
+        }
+    }
+
+    private static LocalDate parseazaData(String text) throws ValidareException {
+        try {
+            return LocalDate.parse(text == null ? "" : text.trim());
+        } catch (DateTimeParseException e) {
+            throw new ValidareException("Data trebuie sÄƒ fie Ã®n formatul AAAA-LL-ZZ (ex: 2026-12-20).");
+        }
+    }
+
+    private static LocalTime parseazaOra(String text) throws ValidareException {
+        try {
+            return LocalTime.parse(text == null ? "" : text.trim());
+        } catch (DateTimeParseException e) {
+            throw new ValidareException("Ora trebuie sÄƒ fie Ã®n formatul HH:MM (ex: 14:30).");
+        }
+    }
+
+    private static int parseazaDurata(String text) throws ValidareException {
+        try {
+            int durata = Integer.parseInt(text == null ? "" : text.trim());
+            if (durata < DURATA_MIN || durata > DURATA_MAX) {
+                throw new ValidareException("Durata trebuie sÄƒ fie Ã®ntre " + DURATA_MIN + " È™i "
+                        + DURATA_MAX + " de minute.");
+            }
+            return durata;
+        } catch (NumberFormatException e) {
+            throw new ValidareException("Durata trebuie sÄƒ fie un numÄƒr de minute (ex: 60).");
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\service\ValidareException.java =====
+package scoala.service;
+
+/** Eroare de validare a datelor introduse (mesajul este afisat direct utilizatorului). */
+public class ValidareException extends Exception {
+    public ValidareException(String mesaj) {
+        super(mesaj);
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\AdaugaCursantDialog.java =====
+package scoala.ui;
+
+import scoala.dao.CategorieDao;
+import scoala.dao.SerieDao;
+import scoala.model.CerereInscriere;
+import scoala.model.Categorie;
+import scoala.model.Serie;
+import scoala.service.InscriereService;
+import scoala.service.ValidareException;
+
+import javax.swing.*;
+import java.awt.*;
+import java.sql.SQLException;
+
+/** Formularul de adaugare a unui cursant nou (cont + cursant + dosar). */
+public class AdaugaCursantDialog extends JDialog {
+
+    private final JTextField campUtilizator = new JTextField(20);
+    private final JPasswordField campParola = new JPasswordField(20);
+    private final JTextField campNume = new JTextField(20);
+    private final JTextField campPrenume = new JTextField(20);
+    private final JTextField campEmail = new JTextField(20);
+    private final JTextField campTelefon = new JTextField(20);
+    private final JTextField campDataNastere = new JTextField(20);
+    private final JComboBox<Serie> comboSerie = new JComboBox<>();
+    private final JComboBox<Categorie> comboCategorie = new JComboBox<>();
+    private final JCheckBox bifaFisa = new JCheckBox("FiÈ™a medicalÄƒ depusÄƒ");
+
+    private final InscriereService inscriereService = new InscriereService();
+    private final Runnable laSucces; // apelat dupa salvare (reincarca tabelul)
+
+    public AdaugaCursantDialog(Window parinte, Runnable laSucces) {
+        super(parinte, "AdaugÄƒ cursant", ModalityType.APPLICATION_MODAL);
+        this.laSucces = laSucces;
+
+        incarcaListe();
+
+        JPanel panou = new JPanel(new GridBagLayout());
+        panou.setBorder(BorderFactory.createEmptyBorder(15, 20, 15, 20));
+        GridBagConstraints g = new GridBagConstraints();
+        g.insets = new Insets(4, 4, 4, 4);
+        g.fill = GridBagConstraints.HORIZONTAL;
+
+        int rand = 0;
+        rand = adaugaRand(panou, g, rand, "Nume *", campNume);
+        rand = adaugaRand(panou, g, rand, "Prenume *", campPrenume);
+        rand = adaugaRand(panou, g, rand, "Data naÈ™terii * (AAAA-LL-ZZ)", campDataNastere);
+        rand = adaugaRand(panou, g, rand, "Email", campEmail);
+        rand = adaugaRand(panou, g, rand, "Telefon", campTelefon);
+        rand = adaugaRand(panou, g, rand, "Nume utilizator *", campUtilizator);
+        rand = adaugaRand(panou, g, rand, "ParolÄƒ iniÈ›ialÄƒ *", campParola);
+        rand = adaugaRand(panou, g, rand, "Serie *", comboSerie);
+        rand = adaugaRand(panou, g, rand, "Categorie *", comboCategorie);
+        rand = adaugaRand(panou, g, rand, "", bifaFisa);
+
+        JButton btnSalveaza = new JButton("SalveazÄƒ");
+        btnSalveaza.addActionListener(e -> salveaza());
+        JButton btnAnuleaza = new JButton("AnuleazÄƒ");
+        btnAnuleaza.addActionListener(e -> dispose());
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+        butoane.add(btnAnuleaza);
+        butoane.add(btnSalveaza);
+
+        add(panou, BorderLayout.CENTER);
+        add(butoane, BorderLayout.SOUTH);
+        getRootPane().setDefaultButton(btnSalveaza);
+        pack();
+        setLocationRelativeTo(parinte);
+    }
+
+    private int adaugaRand(JPanel panou, GridBagConstraints g, int rand, String eticheta, JComponent camp) {
+        g.gridy = rand;
+        g.gridx = 0;
+        panou.add(new JLabel(eticheta), g);
+        g.gridx = 1;
+        panou.add(camp, g);
+        return rand + 1;
+    }
+
+    /** Umple listele derulante cu seriile si categoriile din baza de date. */
+    private void incarcaListe() {
+        try {
+            for (Serie s : new SerieDao().listeaza()) {
+                comboSerie.addItem(s);
+            }
+            for (Categorie c : new CategorieDao().listeaza()) {
+                comboCategorie.addItem(c);
+            }
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la Ã®ncÄƒrcarea seriilor/categoriilor:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void salveaza() {
+        CerereInscriere cerere = new CerereInscriere(
+                campUtilizator.getText(), new String(campParola.getPassword()),
+                campNume.getText(), campPrenume.getText(),
+                campEmail.getText(), campTelefon.getText(), campDataNastere.getText(),
+                (Serie) comboSerie.getSelectedItem(),
+                (Categorie) comboCategorie.getSelectedItem(),
+                bifaFisa.isSelected());
+        try {
+            inscriereService.inscrieCursantNou(cerere);
+            JOptionPane.showMessageDialog(this, "Cursant adÄƒugat cu succes.");
+            laSucces.run();
+            dispose();
+        } catch (ValidareException ex) {
+            JOptionPane.showMessageDialog(this, ex.getMessage(), "Date invalide", JOptionPane.WARNING_MESSAGE);
+        } catch (SQLException ex) {
+            JOptionPane.showMessageDialog(this, "Eroare la baza de date:\n" + ex.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\AdaugaIndisponibilitateDialog.java =====
+package scoala.ui;
+
+import scoala.model.PersoanaOptiune;
+import scoala.service.IndisponibilitateService;
+import scoala.service.ValidareException;
+
+import javax.swing.*;
+import java.awt.*;
+import java.sql.SQLException;
+import java.time.LocalDate;
+import java.util.List;
+
+/**
+ * Formularul de adaugare a unui interval de indisponibilitate.
+ * Pentru cursant/instructor persoana este fixa (contul logat); pentru administrator
+ * formularul are in plus o lista din care se alege persoana.
+ */
+public class AdaugaIndisponibilitateDialog extends JDialog {
+
+    private final JTextField campData = new JTextField(LocalDate.now().plusDays(1).toString(), 20);
+    private final JTextField campDeLa = new JTextField("08:00", 20);
+    private final JTextField campPanaLa = new JTextField("12:00", 20);
+    private final JTextField campMotiv = new JTextField(20);
+
+    private final IndisponibilitateService service = new IndisponibilitateService();
+    private final PersoanaOptiune persoanaFixa;               // null daca se alege din lista
+    private final JComboBox<PersoanaOptiune> comboPersoana;   // null daca persoana este fixa
+    private final Runnable laSucces;
+
+    /** Varianta pentru cursant/instructor: persoana este cea logata. */
+    public AdaugaIndisponibilitateDialog(Window parinte, boolean pentruInstructor, int idProprietar,
+                                         Runnable laSucces) {
+        this(parinte, new PersoanaOptiune(pentruInstructor, idProprietar, ""), null, laSucces);
+    }
+
+    /** Varianta pentru administrator: persoana se alege dintr-o lista. */
+    public AdaugaIndisponibilitateDialog(Window parinte, List<PersoanaOptiune> persoane, Runnable laSucces) {
+        this(parinte, null, persoane, laSucces);
+    }
+
+    private AdaugaIndisponibilitateDialog(Window parinte, PersoanaOptiune persoanaFixa,
+                                          List<PersoanaOptiune> persoane, Runnable laSucces) {
+        super(parinte, "AdaugÄƒ indisponibilitate", ModalityType.APPLICATION_MODAL);
+        this.persoanaFixa = persoanaFixa;
+        this.comboPersoana = persoane == null ? null
+                : new JComboBox<>(persoane.toArray(new PersoanaOptiune[0]));
+        this.laSucces = laSucces;
+
+        JPanel panou = new JPanel(new GridBagLayout());
+        panou.setBorder(BorderFactory.createEmptyBorder(15, 20, 15, 20));
+        GridBagConstraints g = new GridBagConstraints();
+        g.insets = new Insets(4, 4, 4, 4);
+        g.fill = GridBagConstraints.HORIZONTAL;
+
+        int rand = 0;
+        if (comboPersoana != null) {
+            rand = adaugaRand(panou, g, rand, "PersoanÄƒ *", comboPersoana);
+        }
+        rand = adaugaRand(panou, g, rand, "Data * (AAAA-LL-ZZ)", campData);
+        rand = adaugaRand(panou, g, rand, "De la ora * (HH:MM)", campDeLa);
+        rand = adaugaRand(panou, g, rand, "PÃ¢nÄƒ la ora * (HH:MM)", campPanaLa);
+        adaugaRand(panou, g, rand, "Motiv", campMotiv);
+
+        JButton btnSalveaza = new JButton("SalveazÄƒ");
+        btnSalveaza.addActionListener(e -> salveaza());
+        JButton btnAnuleaza = new JButton("AnuleazÄƒ");
+        btnAnuleaza.addActionListener(e -> dispose());
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+        butoane.add(btnAnuleaza);
+        butoane.add(btnSalveaza);
+
+        add(panou, BorderLayout.CENTER);
+        add(butoane, BorderLayout.SOUTH);
+        getRootPane().setDefaultButton(btnSalveaza);
+        pack();
+        setLocationRelativeTo(parinte);
+    }
+
+    private int adaugaRand(JPanel panou, GridBagConstraints g, int rand, String eticheta, JComponent camp) {
+        g.gridy = rand;
+        g.gridx = 0;
+        panou.add(new JLabel(eticheta), g);
+        g.gridx = 1;
+        panou.add(camp, g);
+        return rand + 1;
+    }
+
+    private void salveaza() {
+        PersoanaOptiune persoana = comboPersoana != null
+                ? (PersoanaOptiune) comboPersoana.getSelectedItem() : persoanaFixa;
+        if (persoana == null) {
+            JOptionPane.showMessageDialog(this, "Alege o persoanÄƒ.", "Date invalide", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        try {
+            service.adauga(persoana.instructor(), persoana.id(), campData.getText(), campDeLa.getText(),
+                    campPanaLa.getText(), campMotiv.getText());
+            laSucces.run();
+            dispose();
+        } catch (ValidareException ex) {
+            JOptionPane.showMessageDialog(this, ex.getMessage(), "Date invalide", JOptionPane.WARNING_MESSAGE);
+        } catch (SQLException ex) {
+            JOptionPane.showMessageDialog(this, "Eroare la baza de date:\n" + ex.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\AdaugaInstructorDialog.java =====
+package scoala.ui;
+
+import scoala.model.CerereInstructor;
+import scoala.service.InstructorService;
+import scoala.service.ValidareException;
+
+import javax.swing.*;
+import java.awt.*;
+import java.sql.SQLException;
+
+/** Formularul de adaugare a unui instructor nou (cont + instructor). */
+public class AdaugaInstructorDialog extends JDialog {
+
+    private final JTextField campNume = new JTextField(20);
+    private final JTextField campPrenume = new JTextField(20);
+    private final JTextField campAtestat = new JTextField(20);
+    private final JTextField campUtilizator = new JTextField(20);
+    private final JPasswordField campParola = new JPasswordField(20);
+
+    private final InstructorService instructorService = new InstructorService();
+    private final Runnable laSucces; // apelat dupa salvare (reincarca tabelul)
+
+    public AdaugaInstructorDialog(Window parinte, Runnable laSucces) {
+        super(parinte, "AdaugÄƒ instructor", ModalityType.APPLICATION_MODAL);
+        this.laSucces = laSucces;
+
+        JPanel panou = new JPanel(new GridBagLayout());
+        panou.setBorder(BorderFactory.createEmptyBorder(15, 20, 15, 20));
+        GridBagConstraints g = new GridBagConstraints();
+        g.insets = new Insets(4, 4, 4, 4);
+        g.fill = GridBagConstraints.HORIZONTAL;
+
+        int rand = 0;
+        rand = adaugaRand(panou, g, rand, "Nume *", campNume);
+        rand = adaugaRand(panou, g, rand, "Prenume *", campPrenume);
+        rand = adaugaRand(panou, g, rand, "Atestat", campAtestat);
+        rand = adaugaRand(panou, g, rand, "Nume utilizator *", campUtilizator);
+        adaugaRand(panou, g, rand, "ParolÄƒ iniÈ›ialÄƒ *", campParola);
+
+        JButton btnSalveaza = new JButton("SalveazÄƒ");
+        btnSalveaza.addActionListener(e -> salveaza());
+        JButton btnAnuleaza = new JButton("AnuleazÄƒ");
+        btnAnuleaza.addActionListener(e -> dispose());
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+        butoane.add(btnAnuleaza);
+        butoane.add(btnSalveaza);
+
+        add(panou, BorderLayout.CENTER);
+        add(butoane, BorderLayout.SOUTH);
+        getRootPane().setDefaultButton(btnSalveaza);
+        pack();
+        setLocationRelativeTo(parinte);
+    }
+
+    private int adaugaRand(JPanel panou, GridBagConstraints g, int rand, String eticheta, JComponent camp) {
+        g.gridy = rand;
+        g.gridx = 0;
+        panou.add(new JLabel(eticheta), g);
+        g.gridx = 1;
+        panou.add(camp, g);
+        return rand + 1;
+    }
+
+    private void salveaza() {
+        CerereInstructor cerere = new CerereInstructor(
+                campUtilizator.getText(), new String(campParola.getPassword()),
+                campNume.getText(), campPrenume.getText(), campAtestat.getText());
+        try {
+            instructorService.adaugaInstructor(cerere);
+            JOptionPane.showMessageDialog(this, "Instructor adÄƒugat cu succes.");
+            laSucces.run();
+            dispose();
+        } catch (ValidareException ex) {
+            JOptionPane.showMessageDialog(this, ex.getMessage(), "Date invalide", JOptionPane.WARNING_MESSAGE);
+        } catch (SQLException ex) {
+            JOptionPane.showMessageDialog(this, "Eroare la baza de date:\n" + ex.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\AdminDashboard.java =====
+package scoala.ui;
+
+import scoala.model.Cont;
+
+import javax.swing.*;
+import java.awt.BorderLayout;
+
+/** Dashboard pentru administrator: un tab pentru fiecare zona de lucru. */
+public class AdminDashboard extends DashboardFrame {
+
+    public AdminDashboard(Cont cont) {
+        super(cont, "Administrator");
+
+        JTabbedPane taburi = new JTabbedPane();
+        taburi.addTab("CursanÈ›i", new CursantiPanel());
+        taburi.addTab("Instructori", new InstructoriPanel());
+        taburi.addTab("È˜edinÈ›e practice", new SedintePracticePanel());
+        taburi.addTab("IndisponibilitÄƒÈ›i", new IndisponibilitatiAdminPanel());
+        taburi.addTab("PlÄƒÈ›i È™i examene", new PlatiExamenePanel());
+        taburi.addTab("Rapoarte", placeholder("Aici se genereazÄƒ rapoartele: ITP È™i asigurÄƒri care expirÄƒ, restanÈ›e la platÄƒ, rezultate la examene."));
+
+        // cand se schimba tab-ul, panourile care stiu sa se reincarce isi actualizeaza datele
+        taburi.addChangeListener(e -> {
+            if (taburi.getSelectedComponent() instanceof Reincarcabil panou) {
+                panou.incarca();
+            }
+        });
+
+        zonaContinut.add(taburi, BorderLayout.CENTER);
+    }
+
+    private static JComponent placeholder(String text) {
+        return new JLabel(text, SwingConstants.CENTER);
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\CursantDashboard.java =====
+package scoala.ui;
+
+import scoala.dao.CursantDao;
+import scoala.model.Cont;
+import scoala.model.CursantProfil;
+
+import javax.swing.*;
+import java.awt.BorderLayout;
+import java.sql.SQLException;
+import java.util.Optional;
+
+/** Dashboard pentru cursant: È™edinÈ›ele lui (practice si teoretice) si indisponibilitatile. */
+public class CursantDashboard extends DashboardFrame {
+
+    public CursantDashboard(Cont cont) {
+        super(cont, "Cursant");
+        try {
+            // contul se leaga de profilul de cursant (tabelul Cursant)
+            Optional<CursantProfil> cursant = new CursantDao().gasesteDupaCont(cont.id());
+            if (cursant.isEmpty()) {
+                afiseazaPlaceholder("Acest cont nu are un profil de cursant asociat.");
+                return;
+            }
+            construiesteTaburi(cursant.get());
+        } catch (SQLException e) {
+            afiseazaPlaceholder("Eroare la Ã®ncÄƒrcarea datelor: " + e.getMessage());
+        }
+    }
+
+    private void construiesteTaburi(CursantProfil cursant) {
+        JTabbedPane taburi = new JTabbedPane();
+        taburi.addTab("È˜edinÈ›e practice", new CursantPracticaPanel(cursant));
+        taburi.addTab("È˜edinÈ›e teoretice", new CursantTeoreticaPanel(cursant));
+        taburi.addTab("IndisponibilitÄƒÈ›i", new IndisponibilitatiPanel(false, cursant.idCursant()));
+
+        // cand utilizatorul schimba tab-ul, datele acelui tab se reincarca
+        taburi.addChangeListener(e -> {
+            if (taburi.getSelectedComponent() instanceof Reincarcabil panou) {
+                panou.incarca();
+            }
+        });
+
+        zonaContinut.add(taburi, BorderLayout.CENTER);
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\CursantiPanel.java =====
+package scoala.ui;
+
+import scoala.dao.DosarDao;
+import scoala.model.DosarRand;
+
+import javax.swing.*;
+import javax.swing.table.DefaultTableModel;
+import java.awt.*;
+import java.sql.SQLException;
+
+/** Tab-ul "CursanÈ›i": lista dosarelor de inscriere + buton pentru adaugarea unui cursant. */
+public class CursantiPanel extends JPanel {
+
+    private final DosarDao dosarDao = new DosarDao();
+
+    // tabel needitabil (celulele nu se pot modifica de mana)
+    private final DefaultTableModel model = new DefaultTableModel(
+            new String[]{"ID dosar", "Cursant", "Utilizator", "Serie", "Categorie",
+                    "Status", "FiÈ™Äƒ medicalÄƒ", "Data Ã®nscrierii"}, 0) {
+        @Override
+        public boolean isCellEditable(int rand, int coloana) {
+            return false;
+        }
+    };
+
+    public CursantiPanel() {
+        super(new BorderLayout(8, 8));
+        setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+
+        JButton btnAdauga = new JButton("AdaugÄƒ cursant");
+        btnAdauga.addActionListener(e ->
+                new AdaugaCursantDialog(SwingUtilities.getWindowAncestor(this), this::incarca)
+                        .setVisible(true));
+        JButton btnReincarca = new JButton("ReÃ®ncarcÄƒ");
+        btnReincarca.addActionListener(e -> incarca());
+
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        butoane.add(btnAdauga);
+        butoane.add(btnReincarca);
+
+        add(butoane, BorderLayout.NORTH);
+        add(new JScrollPane(new JTable(model)), BorderLayout.CENTER);
+
+        incarca();
+    }
+
+    /** Reincarca tabelul din baza de date. */
+    private void incarca() {
+        try {
+            model.setRowCount(0);
+            for (DosarRand d : dosarDao.listeaza()) {
+                model.addRow(new Object[]{d.idDosar(), d.cursant(), d.numeUtilizator(), d.codSerie(),
+                        d.codCategorie(), d.status(), d.fisaMedicala() ? "Da" : "Nu", d.dataInscriere()});
+            }
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la Ã®ncÄƒrcarea dosarelor:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\CursantPracticaPanel.java =====
+package scoala.ui;
+
+import scoala.dao.SedintaPracticaDao;
+import scoala.model.CursantProfil;
+import scoala.model.SedintaCursantRand;
+
+import javax.swing.*;
+import javax.swing.table.DefaultTableModel;
+import java.awt.*;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+
+/** Tab-ul cursantului "Sedinte practice": toate sedintele lui, cu calificativ si observatiile instructorului. */
+public class CursantPracticaPanel extends JPanel implements Reincarcabil {
+
+    private final CursantProfil cursant;
+    private final SedintaPracticaDao sedintaDao = new SedintaPracticaDao();
+
+    private final DefaultTableModel model = new DefaultTableModel(
+            new String[]{"Data È™i ora", "DuratÄƒ (min)", "Instructor", "Vehicul", "Status", "Calificativ"}, 0) {
+        @Override
+        public boolean isCellEditable(int rand, int coloana) {
+            return false;
+        }
+    };
+    private final JTable tabel = new JTable(model);
+    private final JTextArea campObservatii = new JTextArea(6, 40);
+    private final List<SedintaCursantRand> randuri = new ArrayList<>();
+
+    public CursantPracticaPanel(CursantProfil cursant) {
+        super(new BorderLayout(8, 8));
+        this.cursant = cursant;
+        setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+        tabel.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+
+        int[] latimi = {130, 100, 160, 240, 90, 110};
+        for (int i = 0; i < latimi.length; i++) {
+            tabel.getColumnModel().getColumn(i).setPreferredWidth(latimi[i]);
+        }
+        tabel.getSelectionModel().addListSelectionListener(e -> {
+            if (!e.getValueIsAdjusting()) {
+                afiseazaObservatii();
+            }
+        });
+
+        JButton btnReincarca = new JButton("ReÃ®ncarcÄƒ");
+        btnReincarca.addActionListener(e -> incarca());
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        butoane.add(btnReincarca);
+
+        campObservatii.setEditable(false);
+        campObservatii.setLineWrap(true);
+        campObservatii.setWrapStyleWord(true);
+        JScrollPane zonaObservatii = new JScrollPane(campObservatii);
+        zonaObservatii.setBorder(BorderFactory.createTitledBorder("ObservaÈ›iile instructorului (manevre exersate)"));
+
+        add(butoane, BorderLayout.NORTH);
+        add(new JScrollPane(tabel), BorderLayout.CENTER);
+        add(zonaObservatii, BorderLayout.SOUTH);
+
+        incarca();
+    }
+
+    @Override
+    public void incarca() {
+        try {
+            randuri.clear();
+            model.setRowCount(0);
+            for (SedintaCursantRand s : sedintaDao.listeazaPentruCursant(cursant.idCursant())) {
+                randuri.add(s);
+                model.addRow(new Object[]{s.dataOra(), s.durataMinute(), s.instructor(), s.vehicul(),
+                        s.status(), s.calificativ() == null ? "" : s.calificativ()});
+            }
+            afiseazaObservatii();
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la Ã®ncÄƒrcarea È™edinÈ›elor:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void afiseazaObservatii() {
+        int rand = tabel.getSelectedRow();
+        if (rand < 0 || rand >= randuri.size()) {
+            campObservatii.setText("");
+            return;
+        }
+        String obs = randuri.get(rand).observatii();
+        campObservatii.setText(obs == null ? "(fÄƒrÄƒ observaÈ›ii)" : obs);
+        campObservatii.setCaretPosition(0);
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\CursantTeoreticaPanel.java =====
+package scoala.ui;
+
+import scoala.dao.SedintaTeoreticaDao;
+import scoala.model.CursantProfil;
+import scoala.model.SedintaTeoreticaRand;
+
+import javax.swing.*;
+import javax.swing.table.DefaultTableModel;
+import java.awt.*;
+import java.sql.SQLException;
+
+/** Tab-ul cursantului "Sedinte teoretice": cursurile din seriile in care este inscris. */
+public class CursantTeoreticaPanel extends JPanel implements Reincarcabil {
+
+    private final CursantProfil cursant;
+    private final SedintaTeoreticaDao sedintaDao = new SedintaTeoreticaDao();
+
+    private final DefaultTableModel model = new DefaultTableModel(
+            new String[]{"Data È™i ora", "Tema", "DuratÄƒ (min)", "Sala", "Serie"}, 0) {
+        @Override
+        public boolean isCellEditable(int rand, int coloana) {
+            return false;
+        }
+    };
+    private final JLabel mesajGol = new JLabel(" ");
+
+    public CursantTeoreticaPanel(CursantProfil cursant) {
+        super(new BorderLayout(8, 8));
+        this.cursant = cursant;
+        setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+
+        JTable tabel = new JTable(model);
+        int[] latimi = {130, 300, 100, 120, 100};
+        for (int i = 0; i < latimi.length; i++) {
+            tabel.getColumnModel().getColumn(i).setPreferredWidth(latimi[i]);
+        }
+
+        JButton btnReincarca = new JButton("ReÃ®ncarcÄƒ");
+        btnReincarca.addActionListener(e -> incarca());
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        butoane.add(btnReincarca);
+
+        add(butoane, BorderLayout.NORTH);
+        add(new JScrollPane(tabel), BorderLayout.CENTER);
+        add(mesajGol, BorderLayout.SOUTH);
+
+        incarca();
+    }
+
+    @Override
+    public void incarca() {
+        try {
+            model.setRowCount(0);
+            for (SedintaTeoreticaRand s : sedintaDao.listeazaPentruCursant(cursant.idCursant())) {
+                model.addRow(new Object[]{s.dataOra(), s.tema(), s.durataMinute(), s.sala(), s.codSerie()});
+            }
+            mesajGol.setText(model.getRowCount() == 0
+                    ? "Nu existÄƒ È™edinÈ›e teoretice programate pentru seria ta." : " ");
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la Ã®ncÄƒrcarea È™edinÈ›elor teoretice:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\DashboardFrame.java =====
+package scoala.ui;
+
+import scoala.model.Cont;
+
+import javax.swing.*;
+import java.awt.*;
+
+/**
+ * Baza comuna a celor 3 dashboard-uri: bara de sus (utilizator + deconectare)
+ * si o zona centrala goala, pe care fiecare dashboard o completeaza.
+ */
+public abstract class DashboardFrame extends JFrame {
+
+    protected final Cont cont;
+    /** Zona in care fiecare dashboard isi pune continutul (tab-uri, tabele etc.). */
+    protected final JPanel zonaContinut = new JPanel(new BorderLayout());
+
+    protected DashboardFrame(Cont cont, String titlu) {
+        super("È˜coala de È™oferi - " + titlu);
+        this.cont = cont;
+        setDefaultCloseOperation(EXIT_ON_CLOSE);
+        setSize(900, 600);
+
+        JLabel info = new JLabel("Conectat ca: " + cont.numeUtilizator()
+                + " (" + cont.rol().eticheta() + ")");
+        JButton btnDeconectare = new JButton("Deconectare");
+        btnDeconectare.addActionListener(e -> Navigator.afiseazaLogin());
+
+        JPanel bara = new JPanel(new BorderLayout());
+        bara.setBorder(BorderFactory.createEmptyBorder(8, 12, 8, 12));
+        bara.add(info, BorderLayout.WEST);
+        bara.add(btnDeconectare, BorderLayout.EAST);
+
+        add(bara, BorderLayout.NORTH);
+        add(zonaContinut, BorderLayout.CENTER);
+    }
+
+    /** Text temporar pentru dashboard-urile inca goale. */
+    protected void afiseazaPlaceholder(String text) {
+        zonaContinut.add(new JLabel(text, SwingConstants.CENTER), BorderLayout.CENTER);
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\FinalizeazaLectieDialog.java =====
+package scoala.ui;
+
+import scoala.service.LectieService;
+import scoala.service.ValidareException;
+
+import javax.swing.*;
+import java.awt.*;
+import java.sql.SQLException;
+
+/**
+ * Dialogul prin care instructorul incheie o lectie (calificativ + observatii/manevre)
+ * sau editeaza datele unei lectii deja incheiate.
+ */
+public class FinalizeazaLectieDialog extends JDialog {
+
+    private final JComboBox<String> comboCalificativ = new JComboBox<>(LectieService.CALIFICATIVE);
+    private final JTextArea campObservatii = new JTextArea(7, 32);
+
+    private final LectieService service = new LectieService();
+    private final int idSedinta;
+    private final int idInstructor;
+    private final Runnable laSucces;
+
+    public FinalizeazaLectieDialog(Window parinte, int idSedinta, int idInstructor,
+                                   String calificativInitial, String observatiiInitiale, Runnable laSucces) {
+        super(parinte, "FinalizeazÄƒ lecÈ›ia", ModalityType.APPLICATION_MODAL);
+        this.idSedinta = idSedinta;
+        this.idInstructor = idInstructor;
+        this.laSucces = laSucces;
+
+        // fara calificativ implicit, ca instructorul sa aleaga constient
+        comboCalificativ.setSelectedItem(calificativInitial);
+        if (calificativInitial == null) {
+            comboCalificativ.setSelectedIndex(-1);
+        }
+        campObservatii.setText(observatiiInitiale == null ? "" : observatiiInitiale);
+        campObservatii.setLineWrap(true);
+        campObservatii.setWrapStyleWord(true);
+
+        JPanel panou = new JPanel(new BorderLayout(8, 8));
+        panou.setBorder(BorderFactory.createEmptyBorder(15, 20, 15, 20));
+
+        JPanel sus = new JPanel(new BorderLayout(8, 0));
+        sus.add(new JLabel("Calificativ *"), BorderLayout.WEST);
+        sus.add(comboCalificativ, BorderLayout.CENTER);
+
+        JPanel centru = new JPanel(new BorderLayout(0, 4));
+        centru.add(new JLabel("ObservaÈ›ii (manevre exersate, greÈ™eli, recomandÄƒri)"), BorderLayout.NORTH);
+        centru.add(new JScrollPane(campObservatii), BorderLayout.CENTER);
+
+        panou.add(sus, BorderLayout.NORTH);
+        panou.add(centru, BorderLayout.CENTER);
+
+        JButton btnSalveaza = new JButton("SalveazÄƒ");
+        btnSalveaza.addActionListener(e -> salveaza());
+        JButton btnAnuleaza = new JButton("AnuleazÄƒ");
+        btnAnuleaza.addActionListener(e -> dispose());
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+        butoane.add(btnAnuleaza);
+        butoane.add(btnSalveaza);
+
+        add(panou, BorderLayout.CENTER);
+        add(butoane, BorderLayout.SOUTH);
+        pack();
+        setLocationRelativeTo(parinte);
+    }
+
+    private void salveaza() {
+        try {
+            service.finalizeaza(idSedinta, idInstructor,
+                    (String) comboCalificativ.getSelectedItem(), campObservatii.getText());
+            laSucces.run();
+            dispose();
+        } catch (ValidareException ex) {
+            JOptionPane.showMessageDialog(this, ex.getMessage(), "Date invalide", JOptionPane.WARNING_MESSAGE);
+        } catch (SQLException ex) {
+            JOptionPane.showMessageDialog(this, "Eroare la baza de date:\n" + ex.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\IndisponibilitatiAdminPanel.java =====
+package scoala.ui;
+
+import scoala.dao.CursantDao;
+import scoala.dao.IndisponibilitateDao;
+import scoala.dao.InstructorDao;
+import scoala.model.CursantProfil;
+import scoala.model.IndisponibilitateAdminRand;
+import scoala.model.InstructorRand;
+import scoala.model.PersoanaOptiune;
+import scoala.service.IndisponibilitateService;
+import scoala.service.ValidareException;
+
+import javax.swing.*;
+import javax.swing.table.DefaultTableModel;
+import java.awt.*;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+
+/** Tab-ul administratorului "Indisponibilitati": intervalele tuturor cursantilor si instructorilor. */
+public class IndisponibilitatiAdminPanel extends JPanel implements Reincarcabil {
+
+    private final IndisponibilitateDao dao = new IndisponibilitateDao();
+    private final IndisponibilitateService service = new IndisponibilitateService();
+
+    private final DefaultTableModel model = new DefaultTableModel(
+            new String[]{"PersoanÄƒ", "Tip", "Data", "De la", "PÃ¢nÄƒ la", "Motiv"}, 0) {
+        @Override
+        public boolean isCellEditable(int rand, int coloana) {
+            return false;
+        }
+    };
+    private final JTable tabel = new JTable(model);
+    /** Aceleasi randuri ca in tabel, pastrate intregi (cu id-urile) pentru stergere. */
+    private final List<IndisponibilitateAdminRand> randuri = new ArrayList<>();
+
+    public IndisponibilitatiAdminPanel() {
+        super(new BorderLayout(8, 8));
+        setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+        tabel.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+
+        int[] latimi = {180, 80, 100, 70, 70, 260};
+        for (int i = 0; i < latimi.length; i++) {
+            tabel.getColumnModel().getColumn(i).setPreferredWidth(latimi[i]);
+        }
+
+        JButton btnAdauga = new JButton("AdaugÄƒ indisponibilitate");
+        btnAdauga.addActionListener(e -> adauga());
+        JButton btnSterge = new JButton("È˜terge");
+        btnSterge.addActionListener(e -> sterge());
+        JButton btnReincarca = new JButton("ReÃ®ncarcÄƒ");
+        btnReincarca.addActionListener(e -> incarca());
+
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        butoane.add(btnAdauga);
+        butoane.add(btnSterge);
+        butoane.add(btnReincarca);
+
+        add(butoane, BorderLayout.NORTH);
+        add(new JScrollPane(tabel), BorderLayout.CENTER);
+
+        incarca();
+    }
+
+    @Override
+    public void incarca() {
+        try {
+            randuri.clear();
+            model.setRowCount(0);
+            for (IndisponibilitateAdminRand i : dao.listeazaToate()) {
+                randuri.add(i);
+                model.addRow(new Object[]{i.persoana(), i.instructor() ? "Instructor" : "Cursant",
+                        i.data(), i.deLa(), i.panaLa(), i.motiv() == null ? "" : i.motiv()});
+            }
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la Ã®ncÄƒrcarea indisponibilitÄƒÈ›ilor:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    /** Pregateste lista cu toti cursantii si instructorii si deschide formularul. */
+    private void adauga() {
+        List<PersoanaOptiune> persoane = new ArrayList<>();
+        try {
+            for (CursantProfil c : new CursantDao().listeaza()) {
+                persoane.add(new PersoanaOptiune(false, c.idCursant(), c.nume() + " " + c.prenume()));
+            }
+            for (InstructorRand i : new InstructorDao().listeaza()) {
+                persoane.add(new PersoanaOptiune(true, i.idInstructor(), i.nume() + " " + i.prenume()));
+            }
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la Ã®ncÄƒrcarea persoanelor:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+        if (persoane.isEmpty()) {
+            JOptionPane.showMessageDialog(this, "Nu existÄƒ niciun cursant sau instructor.",
+                    "ListÄƒ goalÄƒ", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        new AdaugaIndisponibilitateDialog(SwingUtilities.getWindowAncestor(this), persoane, this::incarca)
+                .setVisible(true);
+    }
+
+    private void sterge() {
+        int rand = tabel.getSelectedRow();
+        if (rand < 0) {
+            JOptionPane.showMessageDialog(this, "SelecteazÄƒ mai Ã®ntÃ¢i un interval din tabel.",
+                    "Nicio selecÈ›ie", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        IndisponibilitateAdminRand i = randuri.get(rand);
+        try {
+            service.sterge(i.instructor(), i.idProprietar(), i.id());
+            incarca();
+        } catch (ValidareException e) {
+            JOptionPane.showMessageDialog(this, e.getMessage(), "OperaÈ›ie imposibilÄƒ", JOptionPane.WARNING_MESSAGE);
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la baza de date:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\IndisponibilitatiPanel.java =====
+package scoala.ui;
+
+import scoala.dao.IndisponibilitateDao;
+import scoala.model.IndisponibilitateRand;
+import scoala.service.IndisponibilitateService;
+import scoala.service.ValidareException;
+
+import javax.swing.*;
+import javax.swing.table.DefaultTableModel;
+import java.awt.*;
+import java.sql.SQLException;
+
+/**
+ * Tab-ul "Indisponibilitati": intervalele (de azi incolo) in care persoana nu poate veni.
+ * Reutilizabil: pentruInstructor = true pentru instructor, false pentru cursant.
+ */
+public class IndisponibilitatiPanel extends JPanel implements Reincarcabil {
+
+    private final boolean pentruInstructor;
+    private final int idProprietar;
+    private final IndisponibilitateDao dao = new IndisponibilitateDao();
+    private final IndisponibilitateService service = new IndisponibilitateService();
+
+    private final DefaultTableModel model = new DefaultTableModel(
+            new String[]{"ID", "Data", "De la", "PÃ¢nÄƒ la", "Motiv"}, 0) {
+        @Override
+        public boolean isCellEditable(int rand, int coloana) {
+            return false;
+        }
+    };
+    private final JTable tabel = new JTable(model);
+
+    public IndisponibilitatiPanel(boolean pentruInstructor, int idProprietar) {
+        super(new BorderLayout(8, 8));
+        this.pentruInstructor = pentruInstructor;
+        this.idProprietar = idProprietar;
+        setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+        tabel.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+
+        JButton btnAdauga = new JButton("AdaugÄƒ indisponibilitate");
+        btnAdauga.addActionListener(e ->
+                new AdaugaIndisponibilitateDialog(SwingUtilities.getWindowAncestor(this),
+                        pentruInstructor, idProprietar, this::incarca).setVisible(true));
+        JButton btnSterge = new JButton("È˜terge");
+        btnSterge.addActionListener(e -> sterge());
+        JButton btnReincarca = new JButton("ReÃ®ncarcÄƒ");
+        btnReincarca.addActionListener(e -> incarca());
+
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        butoane.add(btnAdauga);
+        butoane.add(btnSterge);
+        butoane.add(btnReincarca);
+
+        add(butoane, BorderLayout.NORTH);
+        add(new JScrollPane(tabel), BorderLayout.CENTER);
+
+        incarca();
+    }
+
+    @Override
+    public void incarca() {
+        try {
+            model.setRowCount(0);
+            var lista = pentruInstructor ? dao.listeazaPentruInstructor(idProprietar)
+                                         : dao.listeazaPentruCursant(idProprietar);
+            for (IndisponibilitateRand i : lista) {
+                model.addRow(new Object[]{i.id(), i.data(), i.deLa(), i.panaLa(),
+                        i.motiv() == null ? "" : i.motiv()});
+            }
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la Ã®ncÄƒrcarea indisponibilitÄƒÈ›ilor:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void sterge() {
+        int rand = tabel.getSelectedRow();
+        if (rand < 0) {
+            JOptionPane.showMessageDialog(this, "SelecteazÄƒ mai Ã®ntÃ¢i un interval din tabel.",
+                    "Nicio selecÈ›ie", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        int id = (Integer) model.getValueAt(rand, 0);
+        try {
+            service.sterge(pentruInstructor, idProprietar, id);
+            incarca();
+        } catch (ValidareException e) {
+            JOptionPane.showMessageDialog(this, e.getMessage(), "OperaÈ›ie imposibilÄƒ", JOptionPane.WARNING_MESSAGE);
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la baza de date:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\InregistreazaPlataDialog.java =====
+package scoala.ui;
+
+import scoala.model.CerereInregistrarePlata;
+import scoala.model.DosarPlataRand;
+import scoala.service.PlataService;
+import scoala.service.ValidareException;
+
+import javax.swing.*;
+import java.awt.*;
+import java.math.RoundingMode;
+import java.sql.SQLException;
+
+/** Formularul de inregistrare a unei plati pentru dosarul selectat. */
+public class InregistreazaPlataDialog extends JDialog {
+
+    private final DosarPlataRand dosar;
+    private final JComboBox<String> comboMetoda = new JComboBox<>(PlataService.METODE.toArray(new String[0]));
+    private final JTextField campSuma = new JTextField(15);
+
+    private final PlataService service = new PlataService();
+    private final Runnable laSucces; // apelat dupa salvare (reincarca tabelele)
+
+    public InregistreazaPlataDialog(Window parinte, DosarPlataRand dosar, Runnable laSucces) {
+        super(parinte, "ÃŽnregistreazÄƒ platÄƒ", ModalityType.APPLICATION_MODAL);
+        this.dosar = dosar;
+        this.laSucces = laSucces;
+
+        // valoare implicita: tot restul de plata (administratorul o poate modifica)
+        if (dosar.rest().signum() > 0) {
+            campSuma.setText(dosar.rest().setScale(2, RoundingMode.HALF_UP).toPlainString());
+        }
+
+        JPanel panou = new JPanel(new GridBagLayout());
+        panou.setBorder(BorderFactory.createEmptyBorder(15, 20, 15, 20));
+        GridBagConstraints g = new GridBagConstraints();
+        g.insets = new Insets(4, 4, 4, 4);
+        g.fill = GridBagConstraints.HORIZONTAL;
+
+        int rand = 0;
+        rand = adaugaRand(panou, g, rand, "Cursant", new JLabel(dosar.cursant()));
+        rand = adaugaRand(panou, g, rand, "Categorie", new JLabel(dosar.codCategorie()));
+        rand = adaugaRand(panou, g, rand, "PreÈ› / plÄƒtit", new JLabel(
+                PlataService.lei(dosar.pret()) + " / " + PlataService.lei(dosar.platit())));
+        rand = adaugaRand(panou, g, rand, "Rest de platÄƒ", new JLabel(PlataService.lei(dosar.rest())));
+        rand = adaugaRand(panou, g, rand, "MetodÄƒ *", comboMetoda);
+        adaugaRand(panou, g, rand, "SumÄƒ (RON) *", campSuma);
+
+        JButton btnSalveaza = new JButton("ÃŽnregistreazÄƒ");
+        btnSalveaza.addActionListener(e -> salveaza());
+        JButton btnAnuleaza = new JButton("AnuleazÄƒ");
+        btnAnuleaza.addActionListener(e -> dispose());
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+        butoane.add(btnAnuleaza);
+        butoane.add(btnSalveaza);
+
+        add(panou, BorderLayout.CENTER);
+        add(butoane, BorderLayout.SOUTH);
+        getRootPane().setDefaultButton(btnSalveaza);
+        pack();
+        setLocationRelativeTo(parinte);
+    }
+
+    private int adaugaRand(JPanel panou, GridBagConstraints g, int rand, String eticheta, JComponent camp) {
+        g.gridy = rand;
+        g.gridx = 0;
+        panou.add(new JLabel(eticheta), g);
+        g.gridx = 1;
+        panou.add(camp, g);
+        return rand + 1;
+    }
+
+    private void salveaza() {
+        CerereInregistrarePlata cerere = new CerereInregistrarePlata(
+                dosar, (String) comboMetoda.getSelectedItem(), campSuma.getText());
+        try {
+            service.inregistreaza(cerere);
+            JOptionPane.showMessageDialog(this, "Plata a fost Ã®nregistratÄƒ.");
+            laSucces.run();
+            dispose();
+        } catch (ValidareException ex) {
+            JOptionPane.showMessageDialog(this, ex.getMessage(), "PlatÄƒ imposibilÄƒ", JOptionPane.WARNING_MESSAGE);
+        } catch (SQLException ex) {
+            JOptionPane.showMessageDialog(this, "Eroare la baza de date:\n" + ex.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\InstructorDashboard.java =====
+package scoala.ui;
+
+import scoala.dao.InstructorDao;
+import scoala.model.Cont;
+import scoala.model.InstructorRand;
+
+import javax.swing.*;
+import java.awt.BorderLayout;
+import java.sql.SQLException;
+import java.util.Optional;
+
+/** Dashboard pentru instructor: program, istoric al lectiilor si indisponibilitati. */
+public class InstructorDashboard extends DashboardFrame {
+
+    public InstructorDashboard(Cont cont) {
+        super(cont, "Instructor");
+        try {
+            // contul se leaga de profilul de instructor (tabelul Instructor)
+            Optional<InstructorRand> instructor = new InstructorDao().gasesteDupaCont(cont.id());
+            if (instructor.isEmpty()) {
+                afiseazaPlaceholder("Acest cont nu are un profil de instructor asociat.");
+                return;
+            }
+            construiesteTaburi(instructor.get());
+        } catch (SQLException e) {
+            afiseazaPlaceholder("Eroare la Ã®ncÄƒrcarea datelor: " + e.getMessage());
+        }
+    }
+
+    private void construiesteTaburi(InstructorRand instructor) {
+        JTabbedPane taburi = new JTabbedPane();
+        taburi.addTab("Program", new InstructorProgramPanel(instructor));
+        taburi.addTab("Istoric lecÈ›ii", new InstructorIstoricPanel(instructor));
+        taburi.addTab("IndisponibilitÄƒÈ›i", new IndisponibilitatiPanel(true, instructor.idInstructor()));
+
+        // cand utilizatorul schimba tab-ul, datele acelui tab se reincarca (ex: o lectie tocmai finalizata)
+        taburi.addChangeListener(e -> {
+            if (taburi.getSelectedComponent() instanceof Reincarcabil panou) {
+                panou.incarca();
+            }
+        });
+
+        zonaContinut.add(taburi, BorderLayout.CENTER);
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\InstructoriPanel.java =====
+package scoala.ui;
+
+import scoala.dao.InstructorDao;
+import scoala.model.InstructorRand;
+
+import javax.swing.*;
+import javax.swing.table.DefaultTableModel;
+import java.awt.*;
+import java.sql.SQLException;
+
+/** Tab-ul "Instructori": lista instructorilor + buton pentru adaugarea unuia nou. */
+public class InstructoriPanel extends JPanel {
+
+    private final InstructorDao instructorDao = new InstructorDao();
+
+    // tabel needitabil (celulele nu se pot modifica de mana)
+    private final DefaultTableModel model = new DefaultTableModel(
+            new String[]{"ID", "Nume", "Prenume", "Utilizator", "Atestat"}, 0) {
+        @Override
+        public boolean isCellEditable(int rand, int coloana) {
+            return false;
+        }
+    };
+
+    public InstructoriPanel() {
+        super(new BorderLayout(8, 8));
+        setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+
+        JButton btnAdauga = new JButton("AdaugÄƒ instructor");
+        btnAdauga.addActionListener(e ->
+                new AdaugaInstructorDialog(SwingUtilities.getWindowAncestor(this), this::incarca)
+                        .setVisible(true));
+        JButton btnReincarca = new JButton("ReÃ®ncarcÄƒ");
+        btnReincarca.addActionListener(e -> incarca());
+
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        butoane.add(btnAdauga);
+        butoane.add(btnReincarca);
+
+        add(butoane, BorderLayout.NORTH);
+        add(new JScrollPane(new JTable(model)), BorderLayout.CENTER);
+
+        incarca();
+    }
+
+    /** Reincarca tabelul din baza de date. */
+    private void incarca() {
+        try {
+            model.setRowCount(0);
+            for (InstructorRand i : instructorDao.listeaza()) {
+                model.addRow(new Object[]{i.idInstructor(), i.nume(), i.prenume(),
+                        i.numeUtilizator(), i.atestat() == null ? "" : i.atestat()});
+            }
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la Ã®ncÄƒrcarea instructorilor:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\InstructorIstoricPanel.java =====
+package scoala.ui;
+
+import scoala.dao.SedintaPracticaDao;
+import scoala.model.InstructorRand;
+import scoala.model.SedintaInstructorRand;
+
+import javax.swing.*;
+import javax.swing.table.DefaultTableModel;
+import java.awt.*;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+
+/** Tab-ul "Istoric lectii": lectiile efectuate, cu calificativ si observatii (manevre). */
+public class InstructorIstoricPanel extends JPanel implements Reincarcabil {
+
+    private final InstructorRand instructor;
+    private final SedintaPracticaDao sedintaDao = new SedintaPracticaDao();
+
+    private final DefaultTableModel model = new DefaultTableModel(
+            new String[]{"ID", "Data È™i ora", "Cursant", "Categorie", "Vehicul", "Calificativ"}, 0) {
+        @Override
+        public boolean isCellEditable(int rand, int coloana) {
+            return false;
+        }
+    };
+    private final JTable tabel = new JTable(model);
+    private final JTextArea campObservatii = new JTextArea(6, 40);
+    /** Aceleasi randuri ca in tabel, pastrate intregi (cu observatii) ca sa le putem afisa jos. */
+    private final List<SedintaInstructorRand> randuri = new ArrayList<>();
+
+    public InstructorIstoricPanel(InstructorRand instructor) {
+        super(new BorderLayout(8, 8));
+        this.instructor = instructor;
+        setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+        tabel.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+
+        int[] latimi = {40, 130, 160, 80, 240, 110};
+        for (int i = 0; i < latimi.length; i++) {
+            tabel.getColumnModel().getColumn(i).setPreferredWidth(latimi[i]);
+        }
+        // la selectarea unui rand, observatiile lui apar in caseta de jos
+        tabel.getSelectionModel().addListSelectionListener(e -> {
+            if (!e.getValueIsAdjusting()) {
+                afiseazaObservatii();
+            }
+        });
+
+        JButton btnEditeaza = new JButton("EditeazÄƒ calificativ/observaÈ›ii");
+        btnEditeaza.addActionListener(e -> editeaza());
+        JButton btnReincarca = new JButton("ReÃ®ncarcÄƒ");
+        btnReincarca.addActionListener(e -> incarca());
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        butoane.add(btnEditeaza);
+        butoane.add(btnReincarca);
+
+        campObservatii.setEditable(false);
+        campObservatii.setLineWrap(true);
+        campObservatii.setWrapStyleWord(true);
+        JScrollPane zonaObservatii = new JScrollPane(campObservatii);
+        zonaObservatii.setBorder(BorderFactory.createTitledBorder("ObservaÈ›ii (manevre exersate)"));
+
+        add(butoane, BorderLayout.NORTH);
+        add(new JScrollPane(tabel), BorderLayout.CENTER);
+        add(zonaObservatii, BorderLayout.SOUTH);
+
+        incarca();
+    }
+
+    @Override
+    public void incarca() {
+        try {
+            randuri.clear();
+            model.setRowCount(0);
+            for (SedintaInstructorRand s : sedintaDao.listeazaPentruInstructor(
+                    instructor.idInstructor(), "efectuata", false)) {
+                randuri.add(s);
+                model.addRow(new Object[]{s.idSedinta(), s.dataOra(), s.cursant(), s.codCategorie(),
+                        s.vehicul(), s.calificativ() == null ? "" : s.calificativ()});
+            }
+            afiseazaObservatii();
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la Ã®ncÄƒrcarea istoricului:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void afiseazaObservatii() {
+        int rand = tabel.getSelectedRow();
+        if (rand < 0 || rand >= randuri.size()) {
+            campObservatii.setText("");
+            return;
+        }
+        String obs = randuri.get(rand).observatii();
+        campObservatii.setText(obs == null ? "(fÄƒrÄƒ observaÈ›ii)" : obs);
+        campObservatii.setCaretPosition(0);
+    }
+
+    private void editeaza() {
+        int rand = tabel.getSelectedRow();
+        if (rand < 0) {
+            JOptionPane.showMessageDialog(this, "SelecteazÄƒ mai Ã®ntÃ¢i o lecÈ›ie din tabel.",
+                    "Nicio selecÈ›ie", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        SedintaInstructorRand s = randuri.get(rand);
+        new FinalizeazaLectieDialog(SwingUtilities.getWindowAncestor(this), s.idSedinta(),
+                instructor.idInstructor(), s.calificativ(), s.observatii(), this::incarca).setVisible(true);
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\InstructorProgramPanel.java =====
+package scoala.ui;
+
+import scoala.dao.SedintaPracticaDao;
+import scoala.model.InstructorRand;
+import scoala.model.SedintaInstructorRand;
+import scoala.service.SedintaPracticaService;
+import scoala.service.ValidareException;
+
+import javax.swing.*;
+import javax.swing.table.DefaultTableModel;
+import java.awt.*;
+import java.sql.SQLException;
+
+/** Tab-ul "Program" al instructorului: sedintele lui programate + programare, anulare, finalizare. */
+public class InstructorProgramPanel extends JPanel implements Reincarcabil {
+
+    private final InstructorRand instructor;
+    private final SedintaPracticaDao sedintaDao = new SedintaPracticaDao();
+    private final SedintaPracticaService service = new SedintaPracticaService();
+
+    private final DefaultTableModel model = new DefaultTableModel(
+            new String[]{"ID", "Data È™i ora", "DuratÄƒ (min)", "Cursant", "Categorie", "Vehicul"}, 0) {
+        @Override
+        public boolean isCellEditable(int rand, int coloana) {
+            return false;
+        }
+    };
+    private final JTable tabel = new JTable(model);
+
+    public InstructorProgramPanel(InstructorRand instructor) {
+        super(new BorderLayout(8, 8));
+        this.instructor = instructor;
+        setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+        tabel.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+
+        int[] latimi = {40, 130, 100, 160, 80, 240};
+        for (int i = 0; i < latimi.length; i++) {
+            tabel.getColumnModel().getColumn(i).setPreferredWidth(latimi[i]);
+        }
+
+        JButton btnProgrameaza = new JButton("ProgrameazÄƒ È™edinÈ›Äƒ");
+        btnProgrameaza.addActionListener(e ->
+                new ProgrameazaSedintaDialog(SwingUtilities.getWindowAncestor(this), instructor, this::incarca)
+                        .setVisible(true));
+        JButton btnFinalizeaza = new JButton("FinalizeazÄƒ lecÈ›ia");
+        btnFinalizeaza.addActionListener(e -> finalizeaza());
+        JButton btnAnuleaza = new JButton("AnuleazÄƒ È™edinÈ›a");
+        btnAnuleaza.addActionListener(e -> anuleaza());
+        JButton btnReincarca = new JButton("ReÃ®ncarcÄƒ");
+        btnReincarca.addActionListener(e -> incarca());
+
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        butoane.add(btnProgrameaza);
+        butoane.add(btnFinalizeaza);
+        butoane.add(btnAnuleaza);
+        butoane.add(btnReincarca);
+
+        add(butoane, BorderLayout.NORTH);
+        add(new JScrollPane(tabel), BorderLayout.CENTER);
+
+        incarca();
+    }
+
+    @Override
+    public void incarca() {
+        try {
+            model.setRowCount(0);
+            for (SedintaInstructorRand s : sedintaDao.listeazaPentruInstructor(
+                    instructor.idInstructor(), "programata", true)) {
+                model.addRow(new Object[]{s.idSedinta(), s.dataOra(), s.durataMinute(), s.cursant(),
+                        s.codCategorie(), s.vehicul()});
+            }
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la Ã®ncÄƒrcarea programului:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    /** Id-ul sedintei selectate (sau null, cu un mesaj, daca nu e selectata niciuna). */
+    private Integer idSelectat() {
+        int rand = tabel.getSelectedRow();
+        if (rand < 0) {
+            JOptionPane.showMessageDialog(this, "SelecteazÄƒ mai Ã®ntÃ¢i o È™edinÈ›Äƒ din tabel.",
+                    "Nicio selecÈ›ie", JOptionPane.INFORMATION_MESSAGE);
+            return null;
+        }
+        return (Integer) model.getValueAt(rand, 0);
+    }
+
+    private void finalizeaza() {
+        Integer id = idSelectat();
+        if (id == null) {
+            return;
+        }
+        new FinalizeazaLectieDialog(SwingUtilities.getWindowAncestor(this), id,
+                instructor.idInstructor(), null, null, this::incarca).setVisible(true);
+    }
+
+    private void anuleaza() {
+        Integer id = idSelectat();
+        if (id == null) {
+            return;
+        }
+        int raspuns = JOptionPane.showConfirmDialog(this, "Sigur vrei sÄƒ anulezi È™edinÈ›a selectatÄƒ?",
+                "Confirmare", JOptionPane.YES_NO_OPTION);
+        if (raspuns != JOptionPane.YES_OPTION) {
+            return;
+        }
+        try {
+            service.anuleaza(id);
+            incarca();
+        } catch (ValidareException e) {
+            JOptionPane.showMessageDialog(this, e.getMessage(), "OperaÈ›ie imposibilÄƒ", JOptionPane.WARNING_MESSAGE);
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la baza de date:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\LoginFrame.java =====
+package scoala.ui;
+
+import scoala.model.Cont;
+import scoala.service.AuthService;
+
+import javax.swing.*;
+import java.awt.*;
+import java.sql.SQLException;
+import java.util.Arrays;
+import java.util.Optional;
+
+/** Fereastra de logare. */
+public class LoginFrame extends JFrame {
+
+    private final JTextField campUtilizator = new JTextField(18);
+    private final JPasswordField campParola = new JPasswordField(18);
+    private final JLabel etichetaEroare = new JLabel(" ");
+    private final AuthService authService = new AuthService();
+
+    public LoginFrame() {
+        super("È˜coala de È™oferi - Autentificare");
+        setDefaultCloseOperation(EXIT_ON_CLOSE);
+
+        JPanel panou = new JPanel(new GridBagLayout());
+        panou.setBorder(BorderFactory.createEmptyBorder(25, 30, 25, 30));
+        GridBagConstraints g = new GridBagConstraints();
+        g.insets = new Insets(6, 6, 6, 6);
+        g.fill = GridBagConstraints.HORIZONTAL;
+
+        JLabel titlu = new JLabel("Autentificare", SwingConstants.CENTER);
+        titlu.setFont(titlu.getFont().deriveFont(Font.BOLD, 20f));
+        g.gridx = 0; g.gridy = 0; g.gridwidth = 2;
+        panou.add(titlu, g);
+
+        g.gridwidth = 1;
+        g.gridx = 0; g.gridy = 1;
+        panou.add(new JLabel("Utilizator:"), g);
+        g.gridx = 1;
+        panou.add(campUtilizator, g);
+
+        g.gridx = 0; g.gridy = 2;
+        panou.add(new JLabel("ParolÄƒ:"), g);
+        g.gridx = 1;
+        panou.add(campParola, g);
+
+        etichetaEroare.setForeground(Color.RED);
+        g.gridx = 0; g.gridy = 3; g.gridwidth = 2;
+        panou.add(etichetaEroare, g);
+
+        JButton btnLogin = new JButton("Autentificare");
+        btnLogin.addActionListener(e -> incearcaLogin());
+        g.gridy = 4;
+        panou.add(btnLogin, g);
+
+        getRootPane().setDefaultButton(btnLogin); // Enter = click pe buton
+        setContentPane(panou);
+        pack();
+        setResizable(false);
+    }
+
+    private void incearcaLogin() {
+        char[] parola = campParola.getPassword();
+        try {
+            Optional<Cont> cont = authService.autentifica(campUtilizator.getText(), new String(parola));
+            if (cont.isPresent()) {
+                Navigator.afiseazaDashboard(cont.get());
+            } else {
+                etichetaEroare.setText("Utilizator sau parolÄƒ incorecte.");
+                campParola.setText("");
+            }
+        } catch (SQLException ex) {
+            JOptionPane.showMessageDialog(this,
+                    "Eroare la baza de date:\n" + ex.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        } finally {
+            Arrays.fill(parola, '\0'); // stergem parola din memorie
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\Navigator.java =====
+package scoala.ui;
+
+import scoala.model.Cont;
+
+import javax.swing.*;
+
+/**
+ * Gestioneaza ce fereastra este afisata: login sau dashboard-ul potrivit rolului.
+ * Astfel ferestrele nu se cunosc intre ele (login nu stie de dashboard-uri).
+ */
+public final class Navigator {
+
+    private static JFrame fereastraCurenta;
+
+    private Navigator() {
+    }
+
+    public static void afiseazaLogin() {
+        inlocuieste(new LoginFrame());
+    }
+
+    /** Alege dashboard-ul in functie de rolul din Cont.rol. */
+    public static void afiseazaDashboard(Cont cont) {
+        DashboardFrame dashboard = switch (cont.rol()) {
+            case ADMINISTRATOR -> new AdminDashboard(cont);
+            case INSTRUCTOR -> new InstructorDashboard(cont);
+            case CURSANT -> new CursantDashboard(cont);
+        };
+        inlocuieste(dashboard);
+    }
+
+    private static void inlocuieste(JFrame noua) {
+        JFrame veche = fereastraCurenta;
+        fereastraCurenta = noua;
+        noua.setLocationRelativeTo(null);
+        noua.setVisible(true);
+        if (veche != null) {
+            veche.dispose(); // inchidem vechea fereastra DUPA ce s-a deschis cea noua
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\PlatiExamenePanel.java =====
+package scoala.ui;
+
+import javax.swing.*;
+import java.awt.BorderLayout;
+
+/** Tab-ul "PlÄƒÈ›i È™i examene" al administratorului: subtab-uri pentru plÄƒÈ›i si examene. */
+public class PlatiExamenePanel extends JPanel implements Reincarcabil {
+
+    private final JTabbedPane subtaburi = new JTabbedPane();
+
+    public PlatiExamenePanel() {
+        super(new BorderLayout());
+        subtaburi.addTab("PlÄƒÈ›i", new PlatiPanel());
+        subtaburi.addTab("Examene", new JLabel("Aici se programeazÄƒ examenele È™i se noteazÄƒ rezultatele.",
+                SwingConstants.CENTER));
+
+        // la schimbarea subtab-ului, panoul care stie sa se reincarce isi actualizeaza datele
+        subtaburi.addChangeListener(e -> incarca());
+        add(subtaburi, BorderLayout.CENTER);
+    }
+
+    @Override
+    public void incarca() {
+        if (subtaburi.getSelectedComponent() instanceof Reincarcabil panou) {
+            panou.incarca();
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\PlatiPanel.java =====
+package scoala.ui;
+
+import scoala.dao.PlataDao;
+import scoala.model.DosarPlataRand;
+import scoala.model.PlataRand;
+import scoala.service.PlataService;
+
+import javax.swing.*;
+import javax.swing.table.DefaultTableModel;
+import java.awt.*;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Subtab-ul "PlÄƒÈ›i": sus dosarele cu pretul, suma platita si restul; jos platile dosarului selectat.
+ * Plata se inregistreaza pe dosarul selectat.
+ */
+public class PlatiPanel extends JPanel implements Reincarcabil {
+
+    private final PlataDao plataDao = new PlataDao();
+
+    private final DefaultTableModel modelDosare = new DefaultTableModel(
+            new String[]{"ID dosar", "Cursant", "Categorie", "Status", "PreÈ›", "PlÄƒtit", "Rest de platÄƒ"}, 0) {
+        @Override
+        public boolean isCellEditable(int rand, int coloana) {
+            return false;
+        }
+    };
+    private final JTable tabelDosare = new JTable(modelDosare);
+
+    private final DefaultTableModel modelPlati = new DefaultTableModel(
+            new String[]{"Data", "MetodÄƒ", "SumÄƒ"}, 0) {
+        @Override
+        public boolean isCellEditable(int rand, int coloana) {
+            return false;
+        }
+    };
+    private final JTable tabelPlati = new JTable(modelPlati);
+
+    /** Dosarele afisate acum, in aceeasi ordine ca randurile tabelului. */
+    private List<DosarPlataRand> dosare = new ArrayList<>();
+
+    public PlatiPanel() {
+        super(new BorderLayout(8, 8));
+        setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+        tabelDosare.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        tabelDosare.getSelectionModel().addListSelectionListener(e -> {
+            if (!e.getValueIsAdjusting()) {
+                incarcaPlatile();
+            }
+        });
+
+        JButton btnInregistreaza = new JButton("ÃŽnregistreazÄƒ platÄƒ");
+        btnInregistreaza.addActionListener(e -> inregistreaza());
+        JButton btnReincarca = new JButton("ReÃ®ncarcÄƒ");
+        btnReincarca.addActionListener(e -> incarca());
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        butoane.add(btnInregistreaza);
+        butoane.add(btnReincarca);
+
+        JPanel jos = new JPanel(new BorderLayout(0, 4));
+        jos.add(new JLabel("PlÄƒÈ›ile dosarului selectat:"), BorderLayout.NORTH);
+        jos.add(new JScrollPane(tabelPlati), BorderLayout.CENTER);
+
+        JSplitPane impartire = new JSplitPane(JSplitPane.VERTICAL_SPLIT, new JScrollPane(tabelDosare), jos);
+        impartire.setResizeWeight(0.6);
+
+        add(butoane, BorderLayout.NORTH);
+        add(impartire, BorderLayout.CENTER);
+
+        incarca();
+    }
+
+    /** Reincarca dosarele (pastreaza selectia, daca dosarul exista in continuare). */
+    @Override
+    public void incarca() {
+        DosarPlataRand selectat = dosarSelectat();
+        Integer idSelectat = selectat == null ? null : selectat.idDosar();
+        try {
+            dosare = plataDao.listeazaDosareCuRest();
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la Ã®ncÄƒrcarea dosarelor:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+        modelDosare.setRowCount(0);
+        int reselectat = -1;
+        for (int i = 0; i < dosare.size(); i++) {
+            DosarPlataRand d = dosare.get(i);
+            modelDosare.addRow(new Object[]{d.idDosar(), d.cursant(), d.codCategorie(), d.status(),
+                    PlataService.lei(d.pret()), PlataService.lei(d.platit()), PlataService.lei(d.rest())});
+            if (idSelectat != null && d.idDosar() == idSelectat) {
+                reselectat = i;
+            }
+        }
+        if (reselectat >= 0) {
+            tabelDosare.setRowSelectionInterval(reselectat, reselectat);
+        }
+        incarcaPlatile();
+    }
+
+    /** Umple tabelul de jos cu platile dosarului selectat (gol daca nu e selectat niciunul). */
+    private void incarcaPlatile() {
+        modelPlati.setRowCount(0);
+        DosarPlataRand dosar = dosarSelectat();
+        if (dosar == null) {
+            return;
+        }
+        try {
+            for (PlataRand p : plataDao.listeazaPentruDosar(dosar.idDosar())) {
+                modelPlati.addRow(new Object[]{p.dataPlata(), p.metoda(), PlataService.lei(p.suma())});
+            }
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la Ã®ncÄƒrcarea plÄƒÈ›ilor:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    /** Dosarul selectat in tabelul de sus (sau null daca nu e selectat niciunul). */
+    private DosarPlataRand dosarSelectat() {
+        int rand = tabelDosare.getSelectedRow();
+        return (rand >= 0 && rand < dosare.size()) ? dosare.get(rand) : null;
+    }
+
+    private void inregistreaza() {
+        DosarPlataRand dosar = dosarSelectat();
+        if (dosar == null) {
+            JOptionPane.showMessageDialog(this, "SelecteazÄƒ mai Ã®ntÃ¢i un dosar din tabel.",
+                    "Nicio selecÈ›ie", JOptionPane.INFORMATION_MESSAGE);
+            return;
+        }
+        new InregistreazaPlataDialog(SwingUtilities.getWindowAncestor(this), dosar, this::incarca)
+                .setVisible(true);
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\ProgrameazaSedintaDialog.java =====
+package scoala.ui;
+
+import scoala.dao.DosarDao;
+import scoala.dao.InstructorDao;
+import scoala.dao.VehiculDao;
+import scoala.model.CerereSedintaPractica;
+import scoala.model.DosarOptiune;
+import scoala.model.InstructorRand;
+import scoala.model.Vehicul;
+import scoala.service.SedintaPracticaService;
+import scoala.service.ValidareException;
+
+import javax.swing.*;
+import java.awt.*;
+import java.sql.SQLException;
+import java.time.LocalDate;
+
+/**
+ * Formularul de programare a unei sedinte practice.
+ * Folosit de administrator (poate alege orice instructor) si de instructor
+ * (instructorul este fixat pe contul lui si nu poate fi schimbat).
+ */
+public class ProgrameazaSedintaDialog extends JDialog {
+
+    private final JComboBox<DosarOptiune> comboDosar = new JComboBox<>();
+    private final JComboBox<InstructorRand> comboInstructor = new JComboBox<>();
+    private final JComboBox<Vehicul> comboVehicul = new JComboBox<>();
+    // valori implicite: ziua urmatoare, ora 10:00, o ora
+    private final JTextField campData = new JTextField(LocalDate.now().plusDays(1).toString(), 20);
+    private final JTextField campOra = new JTextField("10:00", 20);
+    private final JTextField campDurata = new JTextField("60", 20);
+
+    private final SedintaPracticaService service = new SedintaPracticaService();
+    private final InstructorRand instructorFix; // null = administrator (alege liber)
+    private final Runnable laSucces;            // apelat dupa salvare (reincarca tabelul)
+
+    /** Varianta pentru administrator. */
+    public ProgrameazaSedintaDialog(Window parinte, Runnable laSucces) {
+        this(parinte, null, laSucces);
+    }
+
+    /** Varianta pentru instructor: instructorul este cel dat si nu poate fi schimbat. */
+    public ProgrameazaSedintaDialog(Window parinte, InstructorRand instructorFix, Runnable laSucces) {
+        super(parinte, "ProgrameazÄƒ È™edinÈ›Äƒ practicÄƒ", ModalityType.APPLICATION_MODAL);
+        this.instructorFix = instructorFix;
+        this.laSucces = laSucces;
+
+        incarcaListe();
+
+        JPanel panou = new JPanel(new GridBagLayout());
+        panou.setBorder(BorderFactory.createEmptyBorder(15, 20, 15, 20));
+        GridBagConstraints g = new GridBagConstraints();
+        g.insets = new Insets(4, 4, 4, 4);
+        g.fill = GridBagConstraints.HORIZONTAL;
+
+        int rand = 0;
+        rand = adaugaRand(panou, g, rand, "Cursant (dosar activ) *", comboDosar);
+        rand = adaugaRand(panou, g, rand, "Instructor *", comboInstructor);
+        rand = adaugaRand(panou, g, rand, "Vehicul *", comboVehicul);
+        rand = adaugaRand(panou, g, rand, "Data * (AAAA-LL-ZZ)", campData);
+        rand = adaugaRand(panou, g, rand, "Ora * (HH:MM)", campOra);
+        adaugaRand(panou, g, rand, "Durata * (minute)", campDurata);
+
+        JButton btnSalveaza = new JButton("ProgrameazÄƒ");
+        btnSalveaza.addActionListener(e -> salveaza());
+        JButton btnAnuleaza = new JButton("AnuleazÄƒ");
+        btnAnuleaza.addActionListener(e -> dispose());
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.RIGHT));
+        butoane.add(btnAnuleaza);
+        butoane.add(btnSalveaza);
+
+        add(panou, BorderLayout.CENTER);
+        add(butoane, BorderLayout.SOUTH);
+        getRootPane().setDefaultButton(btnSalveaza);
+        pack();
+        setLocationRelativeTo(parinte);
+    }
+
+    private int adaugaRand(JPanel panou, GridBagConstraints g, int rand, String eticheta, JComponent camp) {
+        g.gridy = rand;
+        g.gridx = 0;
+        panou.add(new JLabel(eticheta), g);
+        g.gridx = 1;
+        panou.add(camp, g);
+        return rand + 1;
+    }
+
+    /** Umple listele derulante din baza de date. */
+    private void incarcaListe() {
+        try {
+            for (DosarOptiune d : new DosarDao().listeazaActive()) {
+                comboDosar.addItem(d);
+            }
+            if (instructorFix != null) {
+                comboInstructor.addItem(instructorFix);
+                comboInstructor.setEnabled(false);
+            } else {
+                for (InstructorRand i : new InstructorDao().listeaza()) {
+                    comboInstructor.addItem(i);
+                }
+            }
+            for (Vehicul v : new VehiculDao().listeaza()) {
+                comboVehicul.addItem(v);
+            }
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la Ã®ncÄƒrcarea listelor:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void salveaza() {
+        CerereSedintaPractica cerere = new CerereSedintaPractica(
+                (DosarOptiune) comboDosar.getSelectedItem(),
+                (InstructorRand) comboInstructor.getSelectedItem(),
+                (Vehicul) comboVehicul.getSelectedItem(),
+                campData.getText(), campOra.getText(), campDurata.getText());
+        try {
+            service.programeaza(cerere);
+            JOptionPane.showMessageDialog(this, "È˜edinÈ›a a fost programatÄƒ.");
+            laSucces.run();
+            dispose();
+        } catch (ValidareException ex) {
+            JOptionPane.showMessageDialog(this, ex.getMessage(), "Programare imposibilÄƒ", JOptionPane.WARNING_MESSAGE);
+        } catch (SQLException ex) {
+            JOptionPane.showMessageDialog(this, "Eroare la baza de date:\n" + ex.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\Reincarcabil.java =====
+package scoala.ui;
+
+/** Un panou care isi poate reincarca datele din baza (apelat cand tab-ul devine activ). */
+public interface Reincarcabil {
+    void incarca();
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\ui\SedintePracticePanel.java =====
+package scoala.ui;
+
+import scoala.dao.SedintaPracticaDao;
+import scoala.model.SedintaPracticaRand;
+import scoala.service.SedintaPracticaService;
+import scoala.service.ValidareException;
+
+import javax.swing.*;
+import javax.swing.table.DefaultTableModel;
+import java.awt.*;
+import java.sql.SQLException;
+
+/** Tab-ul "È˜edinÈ›e practice": lista sedintelor + programare, anulare, marcare ca efectuata. */
+public class SedintePracticePanel extends JPanel {
+
+    private final SedintaPracticaDao sedintaDao = new SedintaPracticaDao();
+    private final SedintaPracticaService service = new SedintaPracticaService();
+
+    private final DefaultTableModel model = new DefaultTableModel(
+            new String[]{"ID", "Data È™i ora", "DuratÄƒ (min)", "Cursant", "Categorie",
+                    "Instructor", "Vehicul", "Status", "Calificativ"}, 0) {
+        @Override
+        public boolean isCellEditable(int rand, int coloana) {
+            return false;
+        }
+    };
+    private final JTable tabel = new JTable(model);
+
+    public SedintePracticePanel() {
+        super(new BorderLayout(8, 8));
+        setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+        tabel.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+
+        // latimi preferate pentru coloane (ID, Data si ora, Durata, Cursant, Categorie,
+        // Instructor, Vehicul, Status, Calificativ), ca textele sa nu fie taiate
+        int[] latimi = {40, 130, 100, 140, 80, 140, 230, 90, 100};
+        for (int i = 0; i < latimi.length; i++) {
+            tabel.getColumnModel().getColumn(i).setPreferredWidth(latimi[i]);
+        }
+
+        JButton btnProgrameaza = new JButton("ProgrameazÄƒ È™edinÈ›Äƒ");
+        btnProgrameaza.addActionListener(e ->
+                new ProgrameazaSedintaDialog(SwingUtilities.getWindowAncestor(this), this::incarca)
+                        .setVisible(true));
+        JButton btnAnuleaza = new JButton("AnuleazÄƒ È™edinÈ›a");
+        btnAnuleaza.addActionListener(e -> anuleaza());
+        JButton btnEfectuata = new JButton("MarcheazÄƒ efectuatÄƒ");
+        btnEfectuata.addActionListener(e -> marcheazaEfectuata());
+        JButton btnReincarca = new JButton("ReÃ®ncarcÄƒ");
+        btnReincarca.addActionListener(e -> incarca());
+
+        JPanel butoane = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        butoane.add(btnProgrameaza);
+        butoane.add(btnAnuleaza);
+        butoane.add(btnEfectuata);
+        butoane.add(btnReincarca);
+
+        add(butoane, BorderLayout.NORTH);
+        add(new JScrollPane(tabel), BorderLayout.CENTER);
+
+        incarca();
+    }
+
+    /** Reincarca tabelul din baza de date. */
+    private void incarca() {
+        try {
+            model.setRowCount(0);
+            for (SedintaPracticaRand s : sedintaDao.listeaza()) {
+                model.addRow(new Object[]{s.idSedinta(), s.dataOra(), s.durataMinute(), s.cursant(),
+                        s.codCategorie(), s.instructor(), s.vehicul(), s.status(),
+                        s.calificativ() == null ? "" : s.calificativ()});
+            }
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la Ã®ncÄƒrcarea È™edinÈ›elor:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    /** Id-ul sedintei selectate in tabel (sau null, cu un mesaj, daca nu e selectata niciuna). */
+    private Integer idSelectat() {
+        int rand = tabel.getSelectedRow();
+        if (rand < 0) {
+            JOptionPane.showMessageDialog(this, "SelecteazÄƒ mai Ã®ntÃ¢i o È™edinÈ›Äƒ din tabel.",
+                    "Nicio selecÈ›ie", JOptionPane.INFORMATION_MESSAGE);
+            return null;
+        }
+        return (Integer) model.getValueAt(rand, 0);
+    }
+
+    private void anuleaza() {
+        Integer id = idSelectat();
+        if (id == null) {
+            return;
+        }
+        int raspuns = JOptionPane.showConfirmDialog(this, "Sigur vrei sÄƒ anulezi È™edinÈ›a selectatÄƒ?",
+                "Confirmare", JOptionPane.YES_NO_OPTION);
+        if (raspuns != JOptionPane.YES_OPTION) {
+            return;
+        }
+        try {
+            service.anuleaza(id);
+            incarca();
+        } catch (ValidareException e) {
+            JOptionPane.showMessageDialog(this, e.getMessage(), "OperaÈ›ie imposibilÄƒ", JOptionPane.WARNING_MESSAGE);
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la baza de date:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void marcheazaEfectuata() {
+        Integer id = idSelectat();
+        if (id == null) {
+            return;
+        }
+        try {
+            service.marcheazaEfectuata(id);
+            incarca();
+        } catch (ValidareException e) {
+            JOptionPane.showMessageDialog(this, e.getMessage(), "OperaÈ›ie imposibilÄƒ", JOptionPane.WARNING_MESSAGE);
+        } catch (SQLException e) {
+            JOptionPane.showMessageDialog(this, "Eroare la baza de date:\n" + e.getMessage(),
+                    "Eroare", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\util\Config.java =====
+package scoala.util;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Citeste setarile din fisierul ".env" (linii de forma CHEIE=valoare) din folderul proiectului.
+ * Daca o cheie lipseste din .env, se foloseste variabila de mediu a sistemului cu acelasi nume.
+ * Java nu citeste .env singur, de aceea avem aceasta clasa mica.
+ */
+public final class Config {
+
+    private static final Path FISIER_ENV = Path.of(".env");
+    private static final Map<String, String> VALORI = new HashMap<>();
+
+    static {
+        incarcaFisier();
+    }
+
+    private Config() {
+    }
+
+    /** Valoarea unei chei sau valoarea implicita daca nu exista. */
+    public static String optional(String cheie, String implicit) {
+        String valoare = cauta(cheie);
+        return valoare != null ? valoare : implicit;
+    }
+
+    /** Valoarea unei chei; daca lipseste, arunca o eroare cu instructiuni clare. */
+    public static String obligatoriu(String cheie) {
+        String valoare = cauta(cheie);
+        if (valoare == null || valoare.isBlank()) {
+            throw new IllegalStateException("Lipseste setarea '" + cheie + "'.\n"
+                    + "Copiaza fisierul .env.example ca .env (in folderul proiectului) si completeaza valorile.");
+        }
+        return valoare;
+    }
+
+    private static String cauta(String cheie) {
+        String dinFisier = VALORI.get(cheie);
+        return dinFisier != null ? dinFisier : System.getenv(cheie);
+    }
+
+    private static void incarcaFisier() {
+        if (!Files.exists(FISIER_ENV)) {
+            return; // fara .env raman variabilele de mediu
+        }
+        try {
+            List<String> linii = Files.readAllLines(FISIER_ENV, StandardCharsets.UTF_8);
+            for (String linie : linii) {
+                String l = linie.trim();
+                if (l.isEmpty() || l.startsWith("#") || !l.contains("=")) {
+                    continue; // ignoram comentariile si liniile goale
+                }
+                int egal = l.indexOf('=');
+                String cheie = l.substring(0, egal).trim();
+                String valoare = l.substring(egal + 1).trim();
+                // eliminam ghilimelele de la capete, daca exista
+                if (valoare.length() >= 2 && (valoare.startsWith("\"") && valoare.endsWith("\"")
+                        || valoare.startsWith("'") && valoare.endsWith("'"))) {
+                    valoare = valoare.substring(1, valoare.length() - 1);
+                }
+                VALORI.put(cheie, valoare);
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Nu am putut citi fisierul .env: " + e.getMessage(), e);
+        }
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\util\HashTool.java =====
+package scoala.util;
+
+/**
+ * Unealta TEMPORARA pentru teste in Etapa 1: afiseaza hash-ul unei parole,
+ * ca sa poti insera manual conturi de test in DBeaver.
+ * Se ruleaza cu argumentul = parola dorita (Run > Edit Configurations > Program arguments).
+ * Se poate sterge dupa Etapa 2, cand conturile se creeaza din aplicatie.
+ */
+public class HashTool {
+    public static void main(String[] args) {
+        if (args.length == 0) {
+            System.out.println("Foloseste: dai parola ca argument.");
+            return;
+        }
+        System.out.println(Parole.hash(args[0]));
+    }
+}
+
+===== D:\Proiecte\Proiect_BazaDate\Aplicatie\ScoalaDeSoferi\src\scoala\util\Parole.java =====
+package scoala.util;
+
+import org.mindrot.jbcrypt.BCrypt;
+
+/** Hash-uirea si verificarea parolelor cu BCrypt (parolele nu se salveaza niciodata in clar). */
+public final class Parole {
+
+    private Parole() {
+    }
+
+    /** Intoarce hash-ul BCrypt (include sarea generata aleator). */
+    public static String hash(String parolaInClar) {
+        return BCrypt.hashpw(parolaInClar, BCrypt.gensalt(10));
+    }
+
+    /** Compara parola introdusa cu hash-ul din baza de date. */
+    public static boolean verifica(String parolaInClar, String hash) {
+        try {
+            return BCrypt.checkpw(parolaInClar, hash);
+        } catch (IllegalArgumentException e) {
+            // valoarea din baza de date nu este un hash BCrypt valid
+            return false;
+        }
+    }
+}
+

@@ -1,6 +1,7 @@
 package scoala.dao;
 
 import scoala.db.Database;
+import scoala.model.IndisponibilitateAdminRand;
 import scoala.model.IndisponibilitateRand;
 
 import java.sql.Connection;
@@ -137,5 +138,41 @@ public class IndisponibilitateDao {
             ps.setInt(2, idProprietar);
             return ps.executeUpdate() == 1;
         }
+    }
+
+    /**
+     * Indisponibilitatile tuturor (de azi incolo), cu numele persoanei. Un rand apartine fie unui
+     * cursant, fie unui instructor, de aceea ambele tabele se leaga cu LEFT JOIN
+     * si numele se alege cu COALESCE (primul care nu este NULL).
+     */
+    public List<IndisponibilitateAdminRand> listeazaToate() throws SQLException {
+        String sql = """
+                SELECT i.id_indisponibilitate, i.`data`,
+                       TIME_FORMAT(i.ora_inceput, '%H:%i') AS de_la,
+                       TIME_FORMAT(i.ora_sfarsit, '%H:%i') AS pana_la, i.motiv,
+                       i.id_cursant, i.id_instructor,
+                       COALESCE(CONCAT(c.nume, ' ', c.prenume), CONCAT(ins.nume, ' ', ins.prenume)) AS persoana
+                FROM Indisponibilitate i
+                LEFT JOIN Cursant c      ON c.id_cursant = i.id_cursant
+                LEFT JOIN Instructor ins ON ins.id_instructor = i.id_instructor
+                WHERE i.`data` >= CURDATE()
+                ORDER BY i.`data`, i.ora_inceput
+                """;
+        List<IndisponibilitateAdminRand> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql);
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                int idCursant = rs.getInt("id_cursant");
+                boolean esteCursant = !rs.wasNull();
+                rezultat.add(new IndisponibilitateAdminRand(
+                        rs.getInt("id_indisponibilitate"), rs.getString("data"),
+                        rs.getString("de_la"), rs.getString("pana_la"), rs.getString("motiv"),
+                        !esteCursant,
+                        esteCursant ? idCursant : rs.getInt("id_instructor"),
+                        rs.getString("persoana")));
+            }
+        }
+        return rezultat;
     }
 }

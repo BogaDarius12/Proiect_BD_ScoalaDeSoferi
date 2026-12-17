@@ -15,8 +15,16 @@ public class AdminDashboard extends DashboardFrame {
         taburi.addTab("Cursanți", new CursantiPanel());
         taburi.addTab("Instructori", new InstructoriPanel());
         taburi.addTab("Ședințe practice", new SedintePracticePanel());
-        taburi.addTab("Plăți și examene", placeholder("Aici se ține evidența plăților și a examenelor."));
+        taburi.addTab("Indisponibilități", new IndisponibilitatiAdminPanel());
+        taburi.addTab("Plăți și examene", new PlatiExamenePanel());
         taburi.addTab("Rapoarte", placeholder("Aici se generează rapoartele: ITP și asigurări care expiră, restanțe la plată, rezultate la examene."));
+
+        // cand se schimba tab-ul, panourile care stiu sa se reincarce isi actualizeaza datele
+        taburi.addChangeListener(e -> {
+            if (taburi.getSelectedComponent() instanceof Reincarcabil panou) {
+                panou.incarca();
+            }
+        });
 
         zonaContinut.add(taburi, BorderLayout.CENTER);
     }

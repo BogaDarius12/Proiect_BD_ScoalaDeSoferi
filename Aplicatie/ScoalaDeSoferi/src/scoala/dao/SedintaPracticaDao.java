@@ -1,6 +1,7 @@
 package scoala.dao;
 
 import scoala.db.Database;
+import scoala.model.SedintaCursantRand;
 import scoala.model.SedintaInstructorRand;
 import scoala.model.SedintaPracticaRand;
 
@@ -191,5 +192,47 @@ public class SedintaPracticaDao {
             ps.setInt(4, idInstructor);
             return ps.executeUpdate() == 1;
         }
+    }
+
+    /**
+     * Toate sedintele unui cursant (pe oricare dintre dosarele lui). Cele programate apar primele,
+     * in ordine cronologica, urmate de restul (efectuate, anulate), cele mai recente primele.
+     */
+    public List<SedintaCursantRand> listeazaPentruCursant(int idCursant) throws SQLException {
+        String sql = """
+                SELECT sp.id_sedinta,
+                       DATE_FORMAT(sp.data_ora, '%Y-%m-%d %H:%i') AS data_ora_txt,
+                       sp.durata_minute, i.nume AS i_nume, i.prenume AS i_prenume,
+                       v.marca, v.model, v.nr_inmatriculare,
+                       sp.status, sp.calificativ, sp.observatii
+                FROM Sedinta_Practica sp
+                JOIN Dosar_Inscriere d ON d.id_dosar = sp.id_dosar
+                JOIN Instructor i      ON i.id_instructor = sp.id_instructor
+                JOIN Vehicul v         ON v.id_vehicul = sp.id_vehicul
+                WHERE d.id_cursant = ?
+                ORDER BY CASE WHEN sp.status = 'programata' THEN 0 ELSE 1 END,
+                         CASE WHEN sp.status = 'programata' THEN sp.data_ora END ASC,
+                         sp.data_ora DESC
+                """;
+        List<SedintaCursantRand> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, idCursant);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    rezultat.add(new SedintaCursantRand(
+                            rs.getInt("id_sedinta"),
+                            rs.getString("data_ora_txt"),
+                            rs.getInt("durata_minute"),
+                            rs.getString("i_nume") + " " + rs.getString("i_prenume"),
+                            rs.getString("marca") + " " + rs.getString("model")
+                                    + " (" + rs.getString("nr_inmatriculare") + ")",
+                            rs.getString("status"),
+                            rs.getString("calificativ"),
+                            rs.getString("observatii")));
+                }
+            }
+        }
+        return rezultat;
     }
 }
