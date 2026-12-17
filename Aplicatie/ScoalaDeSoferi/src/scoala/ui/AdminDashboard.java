@@ -5,7 +5,6 @@ import scoala.model.Cont;
 import javax.swing.*;
 import java.awt.BorderLayout;
 
-/** Dashboard pentru administrator: un tab pentru fiecare zona de lucru. */
 public class AdminDashboard extends DashboardFrame {
 
     public AdminDashboard(Cont cont) {
@@ -18,9 +17,8 @@ public class AdminDashboard extends DashboardFrame {
         taburi.addTab("Ședințe teoretice", new SedinteTeoreticePanel());
         taburi.addTab("Indisponibilități", new IndisponibilitatiAdminPanel());
         taburi.addTab("Plăți și examene", new PlatiExamenePanel());
-        taburi.addTab("Rapoarte", placeholder("Aici se generează rapoartele: ITP și asigurări care expiră, restanțe la plată, rezultate la examene."));
+        taburi.addTab("Rapoarte", new RapoartePanel());
 
-        // cand se schimba tab-ul, panourile care stiu sa se reincarce isi actualizeaza datele
         taburi.addChangeListener(e -> {
             if (taburi.getSelectedComponent() instanceof Reincarcabil panou) {
                 panou.incarca();
@@ -28,9 +26,5 @@ public class AdminDashboard extends DashboardFrame {
         });
 
         zonaContinut.add(taburi, BorderLayout.CENTER);
-    }
-
-    private static JComponent placeholder(String text) {
-        return new JLabel(text, SwingConstants.CENTER);
     }
 }
