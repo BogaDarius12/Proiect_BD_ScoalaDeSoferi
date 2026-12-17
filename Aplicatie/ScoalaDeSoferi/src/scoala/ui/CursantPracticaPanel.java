@@ -11,14 +11,17 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Tab-ul cursantului "Sedinte practice": toate sedintele lui, cu calificativ si observatiile instructorului. */
 public class CursantPracticaPanel extends JPanel implements Reincarcabil {
+
+    private static final String[] COLOANE = {"Data și ora", "Durată (min)", "Instructor", "Vehicul",
+            "Status", "Calificativ"};
+    private static final String[] COLOANE_CAUTARE = {"Data și ora", "Durată (min)", "Instructor",
+            "Vehicul", "Status", "Calificativ", "Observații"};
 
     private final CursantProfil cursant;
     private final SedintaPracticaDao sedintaDao = new SedintaPracticaDao();
 
-    private final DefaultTableModel model = new DefaultTableModel(
-            new String[]{"Data și ora", "Durată (min)", "Instructor", "Vehicul", "Status", "Calificativ"}, 0) {
+    private final DefaultTableModel model = new DefaultTableModel(COLOANE, 0) {
         @Override
         public boolean isCellEditable(int rand, int coloana) {
             return false;
@@ -26,7 +29,10 @@ public class CursantPracticaPanel extends JPanel implements Reincarcabil {
     };
     private final JTable tabel = new JTable(model);
     private final JTextArea campObservatii = new JTextArea(6, 40);
+    private final BaraCautarePanel baraCautare = new BaraCautarePanel(COLOANE_CAUTARE, this::aplicaFiltru);
+    private List<SedintaCursantRand> toateRandurile = new ArrayList<>();
     private final List<SedintaCursantRand> randuri = new ArrayList<>();
+    private boolean actualizezTabel;
 
     public CursantPracticaPanel(CursantProfil cursant) {
         super(new BorderLayout(8, 8));
@@ -39,7 +45,7 @@ public class CursantPracticaPanel extends JPanel implements Reincarcabil {
             tabel.getColumnModel().getColumn(i).setPreferredWidth(latimi[i]);
         }
         tabel.getSelectionModel().addListSelectionListener(e -> {
-            if (!e.getValueIsAdjusting()) {
+            if (!e.getValueIsAdjusting() && !actualizezTabel) {
                 afiseazaObservatii();
             }
         });
@@ -55,7 +61,7 @@ public class CursantPracticaPanel extends JPanel implements Reincarcabil {
         JScrollPane zonaObservatii = new JScrollPane(campObservatii);
         zonaObservatii.setBorder(BorderFactory.createTitledBorder("Observațiile instructorului (manevre exersate)"));
 
-        add(butoane, BorderLayout.NORTH);
+        add(BaraCautarePanel.combinaCuButoane(butoane, baraCautare), BorderLayout.NORTH);
         add(new JScrollPane(tabel), BorderLayout.CENTER);
         add(zonaObservatii, BorderLayout.SOUTH);
 
@@ -65,18 +71,46 @@ public class CursantPracticaPanel extends JPanel implements Reincarcabil {
     @Override
     public void incarca() {
         try {
-            randuri.clear();
-            model.setRowCount(0);
-            for (SedintaCursantRand s : sedintaDao.listeazaPentruCursant(cursant.idCursant())) {
-                randuri.add(s);
-                model.addRow(new Object[]{s.dataOra(), s.durataMinute(), s.instructor(), s.vehicul(),
-                        s.status(), s.calificativ() == null ? "" : s.calificativ()});
-            }
-            afiseazaObservatii();
+            toateRandurile = sedintaDao.listeazaPentruCursant(cursant.idCursant());
         } catch (SQLException e) {
             JOptionPane.showMessageDialog(this, "Eroare la încărcarea ședințelor:\n" + e.getMessage(),
                     "Eroare", JOptionPane.ERROR_MESSAGE);
+            return;
         }
+        aplicaFiltru();
+    }
+
+    private void aplicaFiltru() {
+        int randSelectat = tabel.getSelectedRow();
+        SedintaCursantRand anterioara = (randSelectat >= 0 && randSelectat < randuri.size())
+                ? randuri.get(randSelectat) : null;
+
+        actualizezTabel = true;
+        try {
+            randuri.clear();
+            model.setRowCount(0);
+            int reselectat = -1;
+            for (SedintaCursantRand s : toateRandurile) {
+                String calificativ = s.calificativ() == null ? "" : s.calificativ();
+                String observatii = s.observatii() == null ? "" : s.observatii();
+                if (baraCautare.sePotriveste(s.dataOra(), s.durataMinute(), s.instructor(),
+                        s.vehicul(), s.status(), calificativ, observatii)) {
+                    randuri.add(s);
+                    model.addRow(new Object[]{s.dataOra(), s.durataMinute(), s.instructor(),
+                            s.vehicul(), s.status(), calificativ});
+                    if (s.equals(anterioara)) {
+                        reselectat = randuri.size() - 1;
+                    }
+                }
+            }
+            if (reselectat >= 0) {
+                tabel.setRowSelectionInterval(reselectat, reselectat);
+            }
+        } finally {
+            actualizezTabel = false;
+        }
+        baraCautare.actualizeazaNumarRezultate(randuri.size(), toateRandurile.size());
+        afiseazaObservatii();
     }
 
     private void afiseazaObservatii() {

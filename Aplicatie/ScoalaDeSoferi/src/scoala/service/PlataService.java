@@ -3,6 +3,7 @@ package scoala.service;
 import scoala.dao.PlataDao;
 import scoala.db.Database;
 import scoala.model.CerereInregistrarePlata;
+import scoala.model.DosarInfo;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -10,40 +11,45 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
 
-/**
- * Inregistrarea platilor. Regula principala: suma unei plati nu poate depasi restul de plata
- * al dosarului (pretul categoriei minus platile anterioare). Verificarea si inserarea se fac
- * intr-o singura tranzactie, cu randul dosarului blocat.
- */
 public class PlataService {
 
-    /** Metodele de plata acceptate (se afiseaza in lista derulanta si se salveaza ca text). */
     public static final List<String> METODE = List.of("numerar", "card", "transfer bancar");
+    public static final List<String> METODE_ONLINE = List.of("card", "transfer bancar");
 
     private final PlataDao plataDao = new PlataDao();
 
     public void inregistreaza(CerereInregistrarePlata cerere) throws ValidareException, SQLException {
-        // ---- 1. Validarea datelor din formular ----
+        salveazaPlata(cerere, null, METODE);
+    }
+
+    public void inregistreazaPentruCursant(CerereInregistrarePlata cerere, int idCursant)
+            throws ValidareException, SQLException {
+        salveazaPlata(cerere, idCursant, METODE_ONLINE);
+    }
+
+    private void salveazaPlata(CerereInregistrarePlata cerere, Integer idCursant, List<String> metodePermise)
+            throws ValidareException, SQLException {
         if (cerere.dosar() == null) {
             throw new ValidareException("Alege un dosar din tabel.");
         }
-        if (cerere.metoda() == null || !METODE.contains(cerere.metoda())) {
+        if (cerere.metoda() == null || !metodePermise.contains(cerere.metoda())) {
             throw new ValidareException("Alege metoda de plată.");
         }
         BigDecimal suma = parseazaSuma(cerere.sumaText());
         int idDosar = cerere.dosar().idDosar();
 
-        // ---- 2. Verificarile din baza de date si inserarea, intr-o singura tranzactie ----
         try (Connection conn = Database.getConnection()) {
             conn.setAutoCommit(false);
             try {
-                String status = plataDao.blocheazaDosar(conn, idDosar)
+                DosarInfo dosar = plataDao.blocheazaDosarInfo(conn, idDosar)
                         .orElseThrow(() -> new ValidareException("Dosarul ales nu mai există."));
-                if ("abandonat".equals(status)) {
+                if (idCursant != null && dosar.idCursant() != idCursant) {
+                    throw new ValidareException("Nu poți înregistra plăți pe un dosar care nu îți aparține.");
+                }
+                if ("abandonat".equals(dosar.status())) {
                     throw new ValidareException("Dosarul este abandonat, nu se mai pot înregistra plăți.");
                 }
 
-                // restul se citeste dupa blocarea dosarului, deci include si platile abia comise de altcineva
                 BigDecimal rest = plataDao.restDePlata(conn, idDosar);
                 if (rest.signum() <= 0) {
                     throw new ValidareException("Dosarul este deja achitat integral.");
@@ -62,7 +68,6 @@ public class PlataService {
         }
     }
 
-    /** Formateaza o suma pentru mesaje si tabele: doua zecimale, punct zecimal, fara notatie stiintifica. */
     public static String lei(BigDecimal valoare) {
         return valoare.setScale(2, RoundingMode.HALF_UP).toPlainString() + " RON";
     }

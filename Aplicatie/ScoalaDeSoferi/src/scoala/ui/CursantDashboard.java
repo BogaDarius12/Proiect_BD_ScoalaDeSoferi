@@ -32,6 +32,8 @@ public class CursantDashboard extends DashboardFrame {
         taburi.addTab("Ședințe practice", new CursantPracticaPanel(cursant));
         taburi.addTab("Ședințe teoretice", new CursantTeoreticaPanel(cursant));
         taburi.addTab("Indisponibilități", new IndisponibilitatiPanel(false, cursant.idCursant()));
+        taburi.addTab("Plăți", new CursantPlatiPanel(cursant));
+        taburi.addTab("Examene", new CursantExamenePanel(cursant));
 
         // cand utilizatorul schimba tab-ul, datele acelui tab se reincarca
         taburi.addChangeListener(e -> {

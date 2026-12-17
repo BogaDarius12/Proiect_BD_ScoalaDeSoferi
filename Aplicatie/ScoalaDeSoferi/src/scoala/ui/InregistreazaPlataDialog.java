@@ -10,22 +10,28 @@ import java.awt.*;
 import java.math.RoundingMode;
 import java.sql.SQLException;
 
-/** Formularul de inregistrare a unei plati pentru dosarul selectat. */
 public class InregistreazaPlataDialog extends JDialog {
 
     private final DosarPlataRand dosar;
-    private final JComboBox<String> comboMetoda = new JComboBox<>(PlataService.METODE.toArray(new String[0]));
+    private final Integer idCursant;
+    private final JComboBox<String> comboMetoda;
     private final JTextField campSuma = new JTextField(15);
 
     private final PlataService service = new PlataService();
-    private final Runnable laSucces; // apelat dupa salvare (reincarca tabelele)
+    private final Runnable laSucces;
 
     public InregistreazaPlataDialog(Window parinte, DosarPlataRand dosar, Runnable laSucces) {
-        super(parinte, "Înregistrează plată", ModalityType.APPLICATION_MODAL);
-        this.dosar = dosar;
-        this.laSucces = laSucces;
+        this(parinte, dosar, null, laSucces);
+    }
 
-        // valoare implicita: tot restul de plata (administratorul o poate modifica)
+    public InregistreazaPlataDialog(Window parinte, DosarPlataRand dosar, Integer idCursant, Runnable laSucces) {
+        super(parinte, idCursant == null ? "Înregistrează plată" : "Efectuează plată", ModalityType.APPLICATION_MODAL);
+        this.dosar = dosar;
+        this.idCursant = idCursant;
+        this.laSucces = laSucces;
+        this.comboMetoda = new JComboBox<>(
+                (idCursant == null ? PlataService.METODE : PlataService.METODE_ONLINE).toArray(new String[0]));
+
         if (dosar.rest().signum() > 0) {
             campSuma.setText(dosar.rest().setScale(2, RoundingMode.HALF_UP).toPlainString());
         }
@@ -45,7 +51,7 @@ public class InregistreazaPlataDialog extends JDialog {
         rand = adaugaRand(panou, g, rand, "Metodă *", comboMetoda);
         adaugaRand(panou, g, rand, "Sumă (RON) *", campSuma);
 
-        JButton btnSalveaza = new JButton("Înregistrează");
+        JButton btnSalveaza = new JButton(idCursant == null ? "Înregistrează" : "Plătește");
         btnSalveaza.addActionListener(e -> salveaza());
         JButton btnAnuleaza = new JButton("Anulează");
         btnAnuleaza.addActionListener(e -> dispose());
@@ -73,8 +79,13 @@ public class InregistreazaPlataDialog extends JDialog {
         CerereInregistrarePlata cerere = new CerereInregistrarePlata(
                 dosar, (String) comboMetoda.getSelectedItem(), campSuma.getText());
         try {
-            service.inregistreaza(cerere);
-            JOptionPane.showMessageDialog(this, "Plata a fost înregistrată.");
+            if (idCursant == null) {
+                service.inregistreaza(cerere);
+                JOptionPane.showMessageDialog(this, "Plata a fost înregistrată.");
+            } else {
+                service.inregistreazaPentruCursant(cerere, idCursant);
+                JOptionPane.showMessageDialog(this, "Plata a fost efectuată.");
+            }
             laSucces.run();
             dispose();
         } catch (ValidareException ex) {

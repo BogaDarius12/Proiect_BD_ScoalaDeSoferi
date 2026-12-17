@@ -3,7 +3,6 @@ package scoala.ui;
 import javax.swing.*;
 import java.awt.BorderLayout;
 
-/** Tab-ul "Plăți și examene" al administratorului: subtab-uri pentru plăți si examene. */
 public class PlatiExamenePanel extends JPanel implements Reincarcabil {
 
     private final JTabbedPane subtaburi = new JTabbedPane();
@@ -11,10 +10,8 @@ public class PlatiExamenePanel extends JPanel implements Reincarcabil {
     public PlatiExamenePanel() {
         super(new BorderLayout());
         subtaburi.addTab("Plăți", new PlatiPanel());
-        subtaburi.addTab("Examene", new JLabel("Aici se programează examenele și se notează rezultatele.",
-                SwingConstants.CENTER));
+        subtaburi.addTab("Examene", new ExamenePanel());
 
-        // la schimbarea subtab-ului, panoul care stie sa se reincarce isi actualizeaza datele
         subtaburi.addChangeListener(e -> incarca());
         add(subtaburi, BorderLayout.CENTER);
     }

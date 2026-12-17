@@ -8,21 +8,25 @@ import javax.swing.*;
 import javax.swing.table.DefaultTableModel;
 import java.awt.*;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
 
-/** Tab-ul cursantului "Sedinte teoretice": cursurile din seriile in care este inscris. */
 public class CursantTeoreticaPanel extends JPanel implements Reincarcabil {
+
+    private static final String[] COLOANE = {"Data și ora", "Tema", "Durată (min)", "Sala", "Serie"};
 
     private final CursantProfil cursant;
     private final SedintaTeoreticaDao sedintaDao = new SedintaTeoreticaDao();
 
-    private final DefaultTableModel model = new DefaultTableModel(
-            new String[]{"Data și ora", "Tema", "Durată (min)", "Sala", "Serie"}, 0) {
+    private final DefaultTableModel model = new DefaultTableModel(COLOANE, 0) {
         @Override
         public boolean isCellEditable(int rand, int coloana) {
             return false;
         }
     };
     private final JLabel mesajGol = new JLabel(" ");
+    private final BaraCautarePanel baraCautare = new BaraCautarePanel(COLOANE, this::aplicaFiltru);
+    private List<SedintaTeoreticaRand> toateRandurile = new ArrayList<>();
 
     public CursantTeoreticaPanel(CursantProfil cursant) {
         super(new BorderLayout(8, 8));
@@ -40,7 +44,7 @@ public class CursantTeoreticaPanel extends JPanel implements Reincarcabil {
         JPanel butoane = new JPanel(new FlowLayout(FlowLayout.LEFT));
         butoane.add(btnReincarca);
 
-        add(butoane, BorderLayout.NORTH);
+        add(BaraCautarePanel.combinaCuButoane(butoane, baraCautare), BorderLayout.NORTH);
         add(new JScrollPane(tabel), BorderLayout.CENTER);
         add(mesajGol, BorderLayout.SOUTH);
 
@@ -50,15 +54,29 @@ public class CursantTeoreticaPanel extends JPanel implements Reincarcabil {
     @Override
     public void incarca() {
         try {
-            model.setRowCount(0);
-            for (SedintaTeoreticaRand s : sedintaDao.listeazaPentruCursant(cursant.idCursant())) {
-                model.addRow(new Object[]{s.dataOra(), s.tema(), s.durataMinute(), s.sala(), s.codSerie()});
-            }
-            mesajGol.setText(model.getRowCount() == 0
-                    ? "Nu există ședințe teoretice programate pentru seria ta." : " ");
+            toateRandurile = sedintaDao.listeazaPentruCursant(cursant.idCursant());
         } catch (SQLException e) {
             JOptionPane.showMessageDialog(this, "Eroare la încărcarea ședințelor teoretice:\n" + e.getMessage(),
                     "Eroare", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+        aplicaFiltru();
+    }
+
+    private void aplicaFiltru() {
+        model.setRowCount(0);
+        for (SedintaTeoreticaRand s : toateRandurile) {
+            if (baraCautare.sePotriveste(s.dataOra(), s.tema(), s.durataMinute(), s.sala(), s.codSerie())) {
+                model.addRow(new Object[]{s.dataOra(), s.tema(), s.durataMinute(), s.sala(), s.codSerie()});
+            }
+        }
+        baraCautare.actualizeazaNumarRezultate(model.getRowCount(), toateRandurile.size());
+        if (toateRandurile.isEmpty()) {
+            mesajGol.setText("Nu există ședințe teoretice programate pentru seria ta.");
+        } else if (model.getRowCount() == 0) {
+            mesajGol.setText("Nicio ședință nu corespunde căutării.");
+        } else {
+            mesajGol.setText(" ");
         }
     }
 }

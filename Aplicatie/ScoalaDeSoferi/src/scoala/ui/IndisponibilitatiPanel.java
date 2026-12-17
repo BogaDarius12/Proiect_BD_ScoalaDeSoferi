@@ -9,26 +9,27 @@ import javax.swing.*;
 import javax.swing.table.DefaultTableModel;
 import java.awt.*;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
 
-/**
- * Tab-ul "Indisponibilitati": intervalele (de azi incolo) in care persoana nu poate veni.
- * Reutilizabil: pentruInstructor = true pentru instructor, false pentru cursant.
- */
 public class IndisponibilitatiPanel extends JPanel implements Reincarcabil {
+
+    private static final String[] COLOANE = {"ID", "Data", "De la", "Până la", "Motiv"};
 
     private final boolean pentruInstructor;
     private final int idProprietar;
     private final IndisponibilitateDao dao = new IndisponibilitateDao();
     private final IndisponibilitateService service = new IndisponibilitateService();
 
-    private final DefaultTableModel model = new DefaultTableModel(
-            new String[]{"ID", "Data", "De la", "Până la", "Motiv"}, 0) {
+    private final DefaultTableModel model = new DefaultTableModel(COLOANE, 0) {
         @Override
         public boolean isCellEditable(int rand, int coloana) {
             return false;
         }
     };
     private final JTable tabel = new JTable(model);
+    private final BaraCautarePanel baraCautare = new BaraCautarePanel(COLOANE, this::aplicaFiltru);
+    private List<IndisponibilitateRand> toateRandurile = new ArrayList<>();
 
     public IndisponibilitatiPanel(boolean pentruInstructor, int idProprietar) {
         super(new BorderLayout(8, 8));
@@ -51,7 +52,7 @@ public class IndisponibilitatiPanel extends JPanel implements Reincarcabil {
         butoane.add(btnSterge);
         butoane.add(btnReincarca);
 
-        add(butoane, BorderLayout.NORTH);
+        add(BaraCautarePanel.combinaCuButoane(butoane, baraCautare), BorderLayout.NORTH);
         add(new JScrollPane(tabel), BorderLayout.CENTER);
 
         incarca();
@@ -60,17 +61,25 @@ public class IndisponibilitatiPanel extends JPanel implements Reincarcabil {
     @Override
     public void incarca() {
         try {
-            model.setRowCount(0);
-            var lista = pentruInstructor ? dao.listeazaPentruInstructor(idProprietar)
-                                         : dao.listeazaPentruCursant(idProprietar);
-            for (IndisponibilitateRand i : lista) {
-                model.addRow(new Object[]{i.id(), i.data(), i.deLa(), i.panaLa(),
-                        i.motiv() == null ? "" : i.motiv()});
-            }
+            toateRandurile = pentruInstructor ? dao.listeazaPentruInstructor(idProprietar)
+                                              : dao.listeazaPentruCursant(idProprietar);
         } catch (SQLException e) {
             JOptionPane.showMessageDialog(this, "Eroare la încărcarea indisponibilităților:\n" + e.getMessage(),
                     "Eroare", JOptionPane.ERROR_MESSAGE);
+            return;
         }
+        aplicaFiltru();
+    }
+
+    private void aplicaFiltru() {
+        model.setRowCount(0);
+        for (IndisponibilitateRand i : toateRandurile) {
+            String motiv = i.motiv() == null ? "" : i.motiv();
+            if (baraCautare.sePotriveste(i.id(), i.data(), i.deLa(), i.panaLa(), motiv)) {
+                model.addRow(new Object[]{i.id(), i.data(), i.deLa(), i.panaLa(), motiv});
+            }
+        }
+        baraCautare.actualizeazaNumarRezultate(model.getRowCount(), toateRandurile.size());
     }
 
     private void sterge() {

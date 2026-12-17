@@ -11,14 +11,16 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Tab-ul "Istoric lectii": lectiile efectuate, cu calificativ si observatii (manevre). */
 public class InstructorIstoricPanel extends JPanel implements Reincarcabil {
+
+    private static final String[] COLOANE = {"ID", "Data și ora", "Cursant", "Categorie", "Vehicul", "Calificativ"};
+    private static final String[] COLOANE_CAUTARE = {"ID", "Data și ora", "Cursant", "Categorie",
+            "Vehicul", "Calificativ", "Observații"};
 
     private final InstructorRand instructor;
     private final SedintaPracticaDao sedintaDao = new SedintaPracticaDao();
 
-    private final DefaultTableModel model = new DefaultTableModel(
-            new String[]{"ID", "Data și ora", "Cursant", "Categorie", "Vehicul", "Calificativ"}, 0) {
+    private final DefaultTableModel model = new DefaultTableModel(COLOANE, 0) {
         @Override
         public boolean isCellEditable(int rand, int coloana) {
             return false;
@@ -26,8 +28,10 @@ public class InstructorIstoricPanel extends JPanel implements Reincarcabil {
     };
     private final JTable tabel = new JTable(model);
     private final JTextArea campObservatii = new JTextArea(6, 40);
-    /** Aceleasi randuri ca in tabel, pastrate intregi (cu observatii) ca sa le putem afisa jos. */
+    private final BaraCautarePanel baraCautare = new BaraCautarePanel(COLOANE_CAUTARE, this::aplicaFiltru);
+    private List<SedintaInstructorRand> toateRandurile = new ArrayList<>();
     private final List<SedintaInstructorRand> randuri = new ArrayList<>();
+    private boolean actualizezTabel;
 
     public InstructorIstoricPanel(InstructorRand instructor) {
         super(new BorderLayout(8, 8));
@@ -39,9 +43,8 @@ public class InstructorIstoricPanel extends JPanel implements Reincarcabil {
         for (int i = 0; i < latimi.length; i++) {
             tabel.getColumnModel().getColumn(i).setPreferredWidth(latimi[i]);
         }
-        // la selectarea unui rand, observatiile lui apar in caseta de jos
         tabel.getSelectionModel().addListSelectionListener(e -> {
-            if (!e.getValueIsAdjusting()) {
+            if (!e.getValueIsAdjusting() && !actualizezTabel) {
                 afiseazaObservatii();
             }
         });
@@ -60,7 +63,7 @@ public class InstructorIstoricPanel extends JPanel implements Reincarcabil {
         JScrollPane zonaObservatii = new JScrollPane(campObservatii);
         zonaObservatii.setBorder(BorderFactory.createTitledBorder("Observații (manevre exersate)"));
 
-        add(butoane, BorderLayout.NORTH);
+        add(BaraCautarePanel.combinaCuButoane(butoane, baraCautare), BorderLayout.NORTH);
         add(new JScrollPane(tabel), BorderLayout.CENTER);
         add(zonaObservatii, BorderLayout.SOUTH);
 
@@ -70,19 +73,46 @@ public class InstructorIstoricPanel extends JPanel implements Reincarcabil {
     @Override
     public void incarca() {
         try {
-            randuri.clear();
-            model.setRowCount(0);
-            for (SedintaInstructorRand s : sedintaDao.listeazaPentruInstructor(
-                    instructor.idInstructor(), "efectuata", false)) {
-                randuri.add(s);
-                model.addRow(new Object[]{s.idSedinta(), s.dataOra(), s.cursant(), s.codCategorie(),
-                        s.vehicul(), s.calificativ() == null ? "" : s.calificativ()});
-            }
-            afiseazaObservatii();
+            toateRandurile = sedintaDao.listeazaPentruInstructor(instructor.idInstructor(), "efectuata", false);
         } catch (SQLException e) {
             JOptionPane.showMessageDialog(this, "Eroare la încărcarea istoricului:\n" + e.getMessage(),
                     "Eroare", JOptionPane.ERROR_MESSAGE);
+            return;
         }
+        aplicaFiltru();
+    }
+
+    private void aplicaFiltru() {
+        int randSelectat = tabel.getSelectedRow();
+        Integer idSelectat = (randSelectat >= 0 && randSelectat < randuri.size())
+                ? randuri.get(randSelectat).idSedinta() : null;
+
+        actualizezTabel = true;
+        try {
+            randuri.clear();
+            model.setRowCount(0);
+            int reselectat = -1;
+            for (SedintaInstructorRand s : toateRandurile) {
+                String calificativ = s.calificativ() == null ? "" : s.calificativ();
+                String observatii = s.observatii() == null ? "" : s.observatii();
+                if (baraCautare.sePotriveste(s.idSedinta(), s.dataOra(), s.cursant(),
+                        s.codCategorie(), s.vehicul(), calificativ, observatii)) {
+                    randuri.add(s);
+                    model.addRow(new Object[]{s.idSedinta(), s.dataOra(), s.cursant(),
+                            s.codCategorie(), s.vehicul(), calificativ});
+                    if (idSelectat != null && s.idSedinta() == idSelectat) {
+                        reselectat = randuri.size() - 1;
+                    }
+                }
+            }
+            if (reselectat >= 0) {
+                tabel.setRowSelectionInterval(reselectat, reselectat);
+            }
+        } finally {
+            actualizezTabel = false;
+        }
+        baraCautare.actualizeazaNumarRezultate(randuri.size(), toateRandurile.size());
+        afiseazaObservatii();
     }
 
     private void afiseazaObservatii() {
@@ -98,7 +128,7 @@ public class InstructorIstoricPanel extends JPanel implements Reincarcabil {
 
     private void editeaza() {
         int rand = tabel.getSelectedRow();
-        if (rand < 0) {
+        if (rand < 0 || rand >= randuri.size()) {
             JOptionPane.showMessageDialog(this, "Selectează mai întâi o lecție din tabel.",
                     "Nicio selecție", JOptionPane.INFORMATION_MESSAGE);
             return;

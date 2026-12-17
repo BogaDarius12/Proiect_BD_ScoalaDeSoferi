@@ -9,30 +9,32 @@ import javax.swing.*;
 import javax.swing.table.DefaultTableModel;
 import java.awt.*;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
 
-/** Tab-ul "Ședințe practice": lista sedintelor + programare, anulare, marcare ca efectuata. */
 public class SedintePracticePanel extends JPanel {
+
+    private static final String[] COLOANE = {"ID", "Data și ora", "Durată (min)", "Cursant", "Categorie",
+            "Instructor", "Vehicul", "Status", "Calificativ"};
 
     private final SedintaPracticaDao sedintaDao = new SedintaPracticaDao();
     private final SedintaPracticaService service = new SedintaPracticaService();
 
-    private final DefaultTableModel model = new DefaultTableModel(
-            new String[]{"ID", "Data și ora", "Durată (min)", "Cursant", "Categorie",
-                    "Instructor", "Vehicul", "Status", "Calificativ"}, 0) {
+    private final DefaultTableModel model = new DefaultTableModel(COLOANE, 0) {
         @Override
         public boolean isCellEditable(int rand, int coloana) {
             return false;
         }
     };
     private final JTable tabel = new JTable(model);
+    private final BaraCautarePanel baraCautare = new BaraCautarePanel(COLOANE, this::aplicaFiltru);
+    private List<SedintaPracticaRand> toateRandurile = new ArrayList<>();
 
     public SedintePracticePanel() {
         super(new BorderLayout(8, 8));
         setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
         tabel.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
 
-        // latimi preferate pentru coloane (ID, Data si ora, Durata, Cursant, Categorie,
-        // Instructor, Vehicul, Status, Calificativ), ca textele sa nu fie taiate
         int[] latimi = {40, 130, 100, 140, 80, 140, 230, 90, 100};
         for (int i = 0; i < latimi.length; i++) {
             tabel.getColumnModel().getColumn(i).setPreferredWidth(latimi[i]);
@@ -55,28 +57,47 @@ public class SedintePracticePanel extends JPanel {
         butoane.add(btnEfectuata);
         butoane.add(btnReincarca);
 
-        add(butoane, BorderLayout.NORTH);
+        add(BaraCautarePanel.combinaCuButoane(butoane, baraCautare), BorderLayout.NORTH);
         add(new JScrollPane(tabel), BorderLayout.CENTER);
 
         incarca();
     }
 
-    /** Reincarca tabelul din baza de date. */
     private void incarca() {
         try {
-            model.setRowCount(0);
-            for (SedintaPracticaRand s : sedintaDao.listeaza()) {
-                model.addRow(new Object[]{s.idSedinta(), s.dataOra(), s.durataMinute(), s.cursant(),
-                        s.codCategorie(), s.instructor(), s.vehicul(), s.status(),
-                        s.calificativ() == null ? "" : s.calificativ()});
-            }
+            toateRandurile = sedintaDao.listeaza();
         } catch (SQLException e) {
             JOptionPane.showMessageDialog(this, "Eroare la încărcarea ședințelor:\n" + e.getMessage(),
                     "Eroare", JOptionPane.ERROR_MESSAGE);
+            return;
         }
+        aplicaFiltru();
     }
 
-    /** Id-ul sedintei selectate in tabel (sau null, cu un mesaj, daca nu e selectata niciuna). */
+    private void aplicaFiltru() {
+        int randSelectat = tabel.getSelectedRow();
+        Integer idSelectat = (randSelectat >= 0 && randSelectat < model.getRowCount())
+                ? (Integer) model.getValueAt(randSelectat, 0) : null;
+
+        model.setRowCount(0);
+        int reselectat = -1;
+        for (SedintaPracticaRand s : toateRandurile) {
+            String calificativ = s.calificativ() == null ? "" : s.calificativ();
+            if (baraCautare.sePotriveste(s.idSedinta(), s.dataOra(), s.durataMinute(), s.cursant(),
+                    s.codCategorie(), s.instructor(), s.vehicul(), s.status(), calificativ)) {
+                model.addRow(new Object[]{s.idSedinta(), s.dataOra(), s.durataMinute(), s.cursant(),
+                        s.codCategorie(), s.instructor(), s.vehicul(), s.status(), calificativ});
+                if (idSelectat != null && s.idSedinta() == idSelectat) {
+                    reselectat = model.getRowCount() - 1;
+                }
+            }
+        }
+        if (reselectat >= 0) {
+            tabel.setRowSelectionInterval(reselectat, reselectat);
+        }
+        baraCautare.actualizeazaNumarRezultate(model.getRowCount(), toateRandurile.size());
+    }
+
     private Integer idSelectat() {
         int rand = tabel.getSelectedRow();
         if (rand < 0) {

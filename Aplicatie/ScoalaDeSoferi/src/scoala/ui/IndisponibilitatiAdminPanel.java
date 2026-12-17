@@ -17,21 +17,22 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Tab-ul administratorului "Indisponibilitati": intervalele tuturor cursantilor si instructorilor. */
 public class IndisponibilitatiAdminPanel extends JPanel implements Reincarcabil {
+
+    private static final String[] COLOANE = {"Persoană", "Tip", "Data", "De la", "Până la", "Motiv"};
 
     private final IndisponibilitateDao dao = new IndisponibilitateDao();
     private final IndisponibilitateService service = new IndisponibilitateService();
 
-    private final DefaultTableModel model = new DefaultTableModel(
-            new String[]{"Persoană", "Tip", "Data", "De la", "Până la", "Motiv"}, 0) {
+    private final DefaultTableModel model = new DefaultTableModel(COLOANE, 0) {
         @Override
         public boolean isCellEditable(int rand, int coloana) {
             return false;
         }
     };
     private final JTable tabel = new JTable(model);
-    /** Aceleasi randuri ca in tabel, pastrate intregi (cu id-urile) pentru stergere. */
+    private final BaraCautarePanel baraCautare = new BaraCautarePanel(COLOANE, this::aplicaFiltru);
+    private List<IndisponibilitateAdminRand> toateRandurile = new ArrayList<>();
     private final List<IndisponibilitateAdminRand> randuri = new ArrayList<>();
 
     public IndisponibilitatiAdminPanel() {
@@ -56,7 +57,7 @@ public class IndisponibilitatiAdminPanel extends JPanel implements Reincarcabil 
         butoane.add(btnSterge);
         butoane.add(btnReincarca);
 
-        add(butoane, BorderLayout.NORTH);
+        add(BaraCautarePanel.combinaCuButoane(butoane, baraCautare), BorderLayout.NORTH);
         add(new JScrollPane(tabel), BorderLayout.CENTER);
 
         incarca();
@@ -65,20 +66,29 @@ public class IndisponibilitatiAdminPanel extends JPanel implements Reincarcabil 
     @Override
     public void incarca() {
         try {
-            randuri.clear();
-            model.setRowCount(0);
-            for (IndisponibilitateAdminRand i : dao.listeazaToate()) {
-                randuri.add(i);
-                model.addRow(new Object[]{i.persoana(), i.instructor() ? "Instructor" : "Cursant",
-                        i.data(), i.deLa(), i.panaLa(), i.motiv() == null ? "" : i.motiv()});
-            }
+            toateRandurile = dao.listeazaToate();
         } catch (SQLException e) {
             JOptionPane.showMessageDialog(this, "Eroare la încărcarea indisponibilităților:\n" + e.getMessage(),
                     "Eroare", JOptionPane.ERROR_MESSAGE);
+            return;
         }
+        aplicaFiltru();
     }
 
-    /** Pregateste lista cu toti cursantii si instructorii si deschide formularul. */
+    private void aplicaFiltru() {
+        randuri.clear();
+        model.setRowCount(0);
+        for (IndisponibilitateAdminRand i : toateRandurile) {
+            String tip = i.instructor() ? "Instructor" : "Cursant";
+            String motiv = i.motiv() == null ? "" : i.motiv();
+            if (baraCautare.sePotriveste(i.persoana(), tip, i.data(), i.deLa(), i.panaLa(), motiv)) {
+                randuri.add(i);
+                model.addRow(new Object[]{i.persoana(), tip, i.data(), i.deLa(), i.panaLa(), motiv});
+            }
+        }
+        baraCautare.actualizeazaNumarRezultate(randuri.size(), toateRandurile.size());
+    }
+
     private void adauga() {
         List<PersoanaOptiune> persoane = new ArrayList<>();
         try {
@@ -104,7 +114,7 @@ public class IndisponibilitatiAdminPanel extends JPanel implements Reincarcabil 
 
     private void sterge() {
         int rand = tabel.getSelectedRow();
-        if (rand < 0) {
+        if (rand < 0 || rand >= randuri.size()) {
             JOptionPane.showMessageDialog(this, "Selectează mai întâi un interval din tabel.",
                     "Nicio selecție", JOptionPane.INFORMATION_MESSAGE);
             return;

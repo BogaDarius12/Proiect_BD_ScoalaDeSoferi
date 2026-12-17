@@ -15,6 +15,7 @@ public class AdminDashboard extends DashboardFrame {
         taburi.addTab("Cursanți", new CursantiPanel());
         taburi.addTab("Instructori", new InstructoriPanel());
         taburi.addTab("Ședințe practice", new SedintePracticePanel());
+        taburi.addTab("Ședințe teoretice", new SedinteTeoreticePanel());
         taburi.addTab("Indisponibilități", new IndisponibilitatiAdminPanel());
         taburi.addTab("Plăți și examene", new PlatiExamenePanel());
         taburi.addTab("Rapoarte", placeholder("Aici se generează rapoartele: ITP și asigurări care expiră, restanțe la plată, rezultate la examene."));
