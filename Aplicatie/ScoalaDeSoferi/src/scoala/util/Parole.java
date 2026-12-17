@@ -1,21 +1,25 @@
 package scoala.util;
 
-/**
- * VARIANTA TEMPORARA: parolele sunt salvate in clar.
- * TODO: inlocuieste cu BCrypt (jbcrypt) inainte de predare.
- */
+import org.mindrot.jbcrypt.BCrypt;
+
+/** Hash-uirea si verificarea parolelor cu BCrypt (parolele nu se salveaza niciodata in clar). */
 public final class Parole {
 
     private Parole() {
     }
 
-    /** Momentan nu hash-uieste nimic, intoarce parola neschimbata. */
+    /** Intoarce hash-ul BCrypt (include sarea generata aleator). */
     public static String hash(String parolaInClar) {
-        return parolaInClar;
+        return BCrypt.hashpw(parolaInClar, BCrypt.gensalt(10));
     }
 
-    /** Compara direct parola introdusa cu cea din baza de date. */
+    /** Compara parola introdusa cu hash-ul din baza de date. */
     public static boolean verifica(String parolaInClar, String hash) {
-        return parolaInClar.equals(hash);
+        try {
+            return BCrypt.checkpw(parolaInClar, hash);
+        } catch (IllegalArgumentException e) {
+            // valoarea din baza de date nu este un hash BCrypt valid
+            return false;
+        }
     }
 }

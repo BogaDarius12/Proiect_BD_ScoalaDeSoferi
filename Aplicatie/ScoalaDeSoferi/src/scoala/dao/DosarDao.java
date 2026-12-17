@@ -1,6 +1,8 @@
 package scoala.dao;
 
 import scoala.db.Database;
+import scoala.model.DosarInfo;
+import scoala.model.DosarOptiune;
 import scoala.model.DosarRand;
 
 import java.sql.Connection;
@@ -11,6 +13,7 @@ import java.sql.Statement;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 /** SQL pentru tabelul Dosar_Inscriere. */
 public class DosarDao {
@@ -59,5 +62,44 @@ public class DosarDao {
             }
         }
         return rezultat;
+    }
+
+    /** Dosarele active, pentru listele derulante (ex: programarea unei sedinte). */
+    public List<DosarOptiune> listeazaActive() throws SQLException {
+        String sql = """
+                SELECT d.id_dosar, c.nume, c.prenume, d.cod_categorie, s.cod_serie
+                FROM Dosar_Inscriere d
+                JOIN Cursant c ON c.id_cursant = d.id_cursant
+                JOIN Serie s   ON s.id_serie = d.id_serie
+                WHERE d.status = 'activ'
+                ORDER BY c.nume, c.prenume
+                """;
+        List<DosarOptiune> rezultat = new ArrayList<>();
+        try (Connection conn = Database.getConnection();
+             Statement st = conn.createStatement();
+             ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) {
+                rezultat.add(new DosarOptiune(
+                        rs.getInt("id_dosar"),
+                        rs.getString("nume") + " " + rs.getString("prenume"),
+                        rs.getString("cod_categorie"),
+                        rs.getString("cod_serie")));
+            }
+        }
+        return rezultat;
+    }
+
+    /** Cursantul si statusul unui dosar (gol daca dosarul nu exista). Foloseste conexiunea data. */
+    public Optional<DosarInfo> gaseste(Connection conn, int idDosar) throws SQLException {
+        String sql = "SELECT id_cursant, status FROM Dosar_Inscriere WHERE id_dosar = ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, idDosar);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    return Optional.of(new DosarInfo(rs.getInt("id_cursant"), rs.getString("status")));
+                }
+            }
+        }
+        return Optional.empty();
     }
 }
